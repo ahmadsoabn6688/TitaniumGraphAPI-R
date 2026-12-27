@@ -1,0 +1,17 @@
+[package]
+name = "gqlgate-hooks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+# Your hooks may use any crate: add it here (or `cargo add -p gqlgate-hooks
+# <crate>`) and rebuild.
+[dependencies]
+gqlgate.workspace = true
+bcrypt.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true

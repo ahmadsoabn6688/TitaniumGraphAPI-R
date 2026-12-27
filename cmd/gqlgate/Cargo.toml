@@ -1,0 +1,16 @@
+[package]
+name = "gqlgate-cmd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+gqlgate.workspace = true
+gqlgate-hooks.workspace = true
+tokio.workspace = true
+
+[[bin]]
+name = "gqlgate"
+path = "src/main.rs"

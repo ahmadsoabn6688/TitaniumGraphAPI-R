@@ -1,0 +1,32 @@
+# kubectl apply -k deploy/kubernetes
+#
+# Before that: set your image below, edit gqlgate.yaml, and create the Secret
+# (see secret.example.yaml).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - deployment.yaml
+  - service.yaml
+  - hpa.yaml
+  - pdb.yaml
+  # - ingress.yaml   # set your host name in it first
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: gqlgate
+
+# The image must be built from this repository (your hooks/ are compiled in)
+# and pushed to a registry the cluster can pull from.
+images:
+  - name: gqlgate
+    newName: registry.example.com/gqlgate
+    newTag: "1.0.0"
+
+# The ConfigMap gets a name with a hash of its content, so changing
+# gqlgate.yaml rolls the pods, and a config that does not start never replaces
+# the running ones.
+configMapGenerator:
+  - name: gqlgate-config
+    files:
+      - gqlgate.yaml

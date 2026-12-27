@@ -1,0 +1,27 @@
+# Needs the metrics server. Every replica opens up to database.max_open_conns
+# connections: check maxReplicas * max_open_conns against the database.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gqlgate
+  labels:
+    app.kubernetes.io/name: gqlgate
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gqlgate
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    # Scaling down closes the subscriptions of a pod (clients reconnect), so
+    # not for every dip.
+    scaleDown:
+      stabilizationWindowSeconds: 300

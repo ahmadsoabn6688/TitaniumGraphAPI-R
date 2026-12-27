@@ -1,0 +1,93 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gqlgate
+  labels:
+    app.kubernetes.io/name: gqlgate
+spec:
+  # No `replicas`: the HorizontalPodAutoscaler (hpa.yaml) sets it. Without the
+  # autoscaler, add `replicas: 2`.
+  revisionHistoryLimit: 5
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gqlgate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gqlgate
+    spec:
+      automountServiceAccountToken: false
+      # 5 s preStop + up to 5 s for open requests + 5 s for subscriptions.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: gqlgate
+      containers:
+        - name: gqlgate
+          image: gqlgate
+          args: ["-config", "/etc/gqlgate/gqlgate.yaml"]
+          ports:
+            - name: http
+              containerPort: 8080
+          # GQLGATE_JWT_SECRET and GQLGATE_DB_*, which win over gqlgate.yaml.
+          envFrom:
+            - secretRef:
+                name: gqlgate-secrets
+          env:
+            - name: GQLGATE_LOG_FORMAT
+              value: json
+          # It listens only once the database was reached and introspected, so
+          # /healthz answers when the pod can serve. Allows for
+          # database.startup_wait_seconds.
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            # Keeps serving while the Service stops sending traffic here. The
+            # sleep action needs Kubernetes 1.30 (the image has no shell).
+            preStop:
+              sleep:
+                seconds: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/gqlgate
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: gqlgate-config

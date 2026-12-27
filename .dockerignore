@@ -1,0 +1,11 @@
+# Only what the build needs: everything else (configs, docs, secrets) neither
+# ends up in the image nor invalidates the build cache.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!hooks
+!cmd
+crates/*/tests
+**/target
+**/.env

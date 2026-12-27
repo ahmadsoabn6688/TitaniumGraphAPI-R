@@ -1,0 +1,94 @@
+//! Computed fields on generated table types, for the sample blog schema.
+//!
+//! Activate: rename this file to avatar.rs and rebuild (`docker compose up
+//! --build`). Then, as a role that can read users.email (admin in the demo
+//! config):
+//!
+//! ```graphql
+//! { users_connection { nodes { name avatar_url(size: 120) published_posts } } }
+//! ```
+//!
+//! avatar_url only exists for roles that can read email (it declares
+//! `requires: email`); a role whose select permission hides email does not
+//! see the field at all. published_posts needs only id, so every role that
+//! can read users.id gets it, including through relationships:
+//!
+//! ```graphql
+//! { posts_connection { nodes { title author { name published_posts } } } }
+//! ```
+
+use std::collections::HashMap;
+
+use gqlgate::prelude::*;
+use sha2::{Digest, Sha256};
+
+pub fn register(r: &mut Registry) {
+    let int = || TypeRef::named("Int");
+
+    // A per-row field: pure computation over the parent row, no I/O, so
+    // `Row` (one call per row) is fine.
+    r.object_field(ObjectField {
+        table: "users".into(),
+        name: "avatar_url".into(),
+        allowed_roles: vec![],
+        requires: vec!["email".into()], // the role must be able to read it
+        ty: TypeRef::named("String"),
+        args: Args::from([("size".into(), InputValueDef::new(int()).default(80).describe("Pixels (1-2048)."))]),
+        description: "Gravatar URL derived from the user's email.".into(),
+        deprecation_reason: String::new(),
+        types: vec![],
+        resolver: ObjectFieldResolver::Row(Arc::new(|p| Box::pin(async move { avatar_url(&p) }))),
+    });
+
+    // A batched field: it reads the database, so it uses `Batch`: one query
+    // per wave of users instead of one per row.
+    r.object_field(ObjectField {
+        table: "users".into(),
+        name: "published_posts".into(),
+        allowed_roles: vec![],
+        requires: vec!["id".into()],
+        ty: int().non_null(),
+        args: Args::new(),
+        description: "Number of published posts by this user.".into(),
+        deprecation_reason: String::new(),
+        types: vec![],
+        resolver: ObjectFieldResolver::Batch(Arc::new(|rows| Box::pin(published_posts(rows)))),
+    });
+}
+
+fn avatar_url(p: &ObjectFieldParams) -> FieldResult {
+    let email = p.row.get("email").and_then(Value::as_str).unwrap_or_default();
+    if email.is_empty() {
+        return Ok(Value::Null);
+    }
+    let size = p.args.get("size").and_then(Value::as_i64).unwrap_or_default();
+    if !(1..=2048).contains(&size) {
+        return Err("size must be between 1 and 2048".into());
+    }
+    let hash = hex::encode(Sha256::digest(email.trim().to_lowercase()));
+    Ok(format!("https://www.gravatar.com/avatar/{hash}?s={size}&d=identicon").into())
+}
+
+/// `db` is the gateway's own pool and is NOT subject to RBAC: the query
+/// itself must only reveal what every role seeing the field may know. Here
+/// that is the number of PUBLISHED posts, which anonymous callers can count
+/// anyway.
+async fn published_posts(rows: Vec<ObjectFieldParams>) -> Result<Vec<Value>, FieldError> {
+    let Some(first) = rows.first() else { return Ok(vec![]) };
+    let ids: Vec<Value> = rows.iter().map(|p| p.row.get("id").cloned().unwrap_or_default()).collect();
+    let marks = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "SELECT author_id, COUNT(*) FROM posts WHERE published = 1 AND author_id IN ({marks}) GROUP BY author_id"
+    );
+    let found = first.db.query(&sql, &ids).await.map_err(|e| e.to_string())?;
+    let counts: HashMap<i64, Value> = found
+        .rows
+        .into_iter()
+        .filter_map(|row| match row.as_slice() {
+            [id, n] => Some((id.as_i64()?, n.clone())),
+            _ => None,
+        })
+        .collect();
+    // One result per row, in order.
+    Ok(ids.iter().map(|id| id.as_i64().and_then(|id| counts.get(&id).cloned()).unwrap_or(Value::Int(0))).collect())
+}

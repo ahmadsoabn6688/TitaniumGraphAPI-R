@@ -1,0 +1,12 @@
+# Node drains take the pods down one at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gqlgate
+  labels:
+    app.kubernetes.io/name: gqlgate
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gqlgate

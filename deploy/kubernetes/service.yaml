@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: gqlgate
+  labels:
+    app.kubernetes.io/name: gqlgate
+spec:
+  selector:
+    app.kubernetes.io/name: gqlgate
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      # Plain HTTP including WebSocket upgrades (subscriptions).
+      appProtocol: http

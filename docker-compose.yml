@@ -1,0 +1,48 @@
+# Runs the gateway against YOUR TiDB:
+#
+#   docker compose up --build
+#
+# compiles the gateway (with your hooks/ directory baked in), introspects the
+# schema named in gqlgate.yaml, and serves GraphQL + GraphiQL at
+# http://localhost:8080/graphql
+#
+# Which database: database.* in gqlgate.yaml, or GQLGATE_DB_* in the
+# environment or a .env file next to this file (see .env.example), which take
+# PRIORITY over gqlgate.yaml. A TiDB on this machine is reached as
+# host.docker.internal. For the demo schema, load example/seed.sql into it.
+#
+# Get a dev token (demo schema: user 1 = author, 4 = admin):
+#
+#   docker compose exec gqlgate gqlgate -config /etc/gqlgate/gqlgate.yaml -print-token 1
+
+services:
+  gqlgate:
+    build: .
+    image: gqlgate:local
+    ports:
+      - "8080:8080"
+    environment:
+      # For development only: anyone who knows the secret can sign tokens. Set
+      # your own (at least 32 bytes) in .env.
+      GQLGATE_JWT_SECRET: ${GQLGATE_JWT_SECRET:-dev-secret-change-me-0123456789abcdef}
+      # Without a value: passed on when set (in the shell or .env), otherwise
+      # not set at all, so that gqlgate.yaml decides.
+      GQLGATE_DB_HOST:
+      GQLGATE_DB_PORT:
+      GQLGATE_DB_USER:
+      GQLGATE_DB_PASSWORD:
+      GQLGATE_DB_SCHEMA:
+      GQLGATE_WAIT_DB:
+      GQLGATE_LOG_FORMAT:
+      RUST_LOG:
+    volumes:
+      # The config is mounted (not baked in), so hot_reload picks up edits to
+      # gqlgate.yaml without a rebuild. Rebuild only when hooks/ changes.
+      - ./gqlgate.yaml:/etc/gqlgate/gqlgate.yaml:ro
+    extra_hosts:
+      # Docker Desktop knows this name anyway; on Linux it needs this line.
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped

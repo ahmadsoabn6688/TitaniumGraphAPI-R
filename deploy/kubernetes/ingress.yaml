@@ -1,0 +1,29 @@
+# Optional: enable it in kustomization.yaml after setting your host name, TLS
+# secret and ingress class.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gqlgate
+  labels:
+    app.kubernetes.io/name: gqlgate
+  annotations:
+    # For ingress-nginx, whose default closes a WebSocket (subscription) after
+    # 60 s without traffic. Other controllers have settings of their own.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [graphql.example.com]
+      secretName: gqlgate-tls
+  rules:
+    - host: graphql.example.com
+      http:
+        paths:
+          - path: /graphql
+            pathType: Prefix
+            backend:
+              service:
+                name: gqlgate
+                port:
+                  name: http

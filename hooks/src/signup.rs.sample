@@ -1,0 +1,82 @@
+//! Sample compiled hook file. To activate: rename to signup.rs and rebuild
+//! (docker compose up --build). It adds a `signup_author` mutation with REAL
+//! bcrypt password hashing and a before-insert validation hook you can wire
+//! in YAML as:
+//!
+//! ```yaml
+//! hooks:
+//!   tables:
+//!     posts:
+//!       before_insert: [validate_post]
+//! ```
+
+use gqlgate::prelude::*;
+
+pub fn register(r: &mut Registry) {
+    // A lifecycle hook: reject blank post titles (runs in the mutation's
+    // transaction, which an error rolls back).
+    r.mutation_hook(
+        "validate_post",
+        hook_fn(|ev| {
+            Box::pin(async move {
+                for row in ev.values {
+                    let title = row.get("title").and_then(Value::as_str).unwrap_or_default();
+                    if title.trim().is_empty() {
+                        return Err("post title must not be empty".into());
+                    }
+                }
+                Ok(())
+            })
+        }),
+    );
+
+    // A custom mutation: create a user with a bcrypt-hashed password and
+    // return a signed JWT. Only the anonymous role sees this field. It is a
+    // minimal variant of the `signup` mutation auth.rs already registers;
+    // custom field names must be unique per role, so it has a name of its own
+    // (two fields named `signup` would fail startup).
+    let string = || TypeRef::named("String").non_null();
+    r.custom_field(CustomField {
+        name: "signup_author".into(),
+        operation: Operation::Mutation,
+        allowed_roles: vec!["anonymous".into()],
+        field: FieldDef::new(
+            string(),
+            Resolver::new(|p| Resolved::defer(signup_author(p.ctx.clone(), p.args.clone()))),
+        )
+        .arg("username", InputValueDef::new(string()))
+        .arg("password", InputValueDef::new(string())),
+        types: vec![], // definitions of custom object/input types the field uses
+    });
+}
+
+async fn signup_author(ctx: ExecContext, args: Arc<Map>) -> FieldResult {
+    let arg = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let (username, password) = (arg("username"), arg("password"));
+    if username.len() < 3 || password.len() < 6 {
+        return Err("username must be >= 3 chars and password >= 6".into());
+    }
+    // Slow on purpose, so off the async threads.
+    let hash = tokio::task::spawn_blocking(move || bcrypt::hash(password, 10))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let gate = Gate::from_context(&ctx).ok_or("gate unavailable")?;
+    let created = gate
+        .db()
+        .exec(
+            "INSERT INTO users (username, password, role, name, email) VALUES (?, ?, 'author', ?, ?)",
+            &[
+                username.as_str().into(),
+                hash.into(),
+                username.as_str().into(),
+                format!("{username}@example.com").into(),
+            ],
+        )
+        .await
+        .map_err(|e| format!("signup failed (username may be taken): {e}"))?;
+    // sign_token issues the same tokens the gateway verifies (iat/exp/iss/aud
+    // are filled in automatically).
+    let claims = Map::from([("sub".into(), created.last_insert_id.into())]);
+    Ok(gate.sign_token(claims).map_err(|e| e.to_string())?.into())
+}

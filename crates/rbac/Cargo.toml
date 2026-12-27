@@ -1,0 +1,16 @@
+[package]
+name = "gqlgate-rbac"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+gqlgate-catalog.workspace = true
+gqlgate-config.workspace = true
+gqlgate-graphql.workspace = true
+
+[dev-dependencies]
+gqlgate-db.workspace = true
+tokio.workspace = true

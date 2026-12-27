@@ -1,0 +1,292 @@
+//! Executing one operation and turning its result into response bytes, the
+//! same for HTTP requests and for operations of a WebSocket.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gqlgate_graphql::ast::Document;
+use gqlgate_graphql::exec::write_json_str;
+use gqlgate_graphql::{ExecContext, ExecParams, GqlError, Map, Response, execute};
+use gqlgate_rbac::Identity;
+use gqlgate_schema::{CODE_RESPONSE_TOO_LARGE, CODE_TIMEOUT, ResponseTracker};
+
+use crate::depth::check_depth;
+use crate::{ContextExt, RoleSchema, State};
+
+/// Ends an error message when a mutation of the request has committed
+/// nonetheless.
+const MUTATION_APPLIED_NOTE: &str = " (the mutation itself was applied; do not retry it)";
+
+/// Why a document cannot be executed.
+#[derive(Debug)]
+pub(crate) enum Rejected {
+    /// Over server.max_query_depth.
+    TooDeep(String),
+    /// Syntax or validation errors.
+    Invalid(Vec<GqlError>),
+}
+
+/// The parsed and validated document of a query, from the role's cache when
+/// it was seen before.
+pub(crate) fn prepare(st: &State, role: &RoleSchema, query: &str) -> Result<Arc<Document>, Rejected> {
+    let max_depth = st.cfg.server.max_query_depth;
+    match role.documents.get_or_prepare(&role.schema, query) {
+        // Not worth remembering: the walk costs less than the cache lookup.
+        Ok(doc) => check_depth(&doc, max_depth).map(|()| doc).map_err(Rejected::TooDeep),
+        // Too deep is the more important thing to say about a document that
+        // is also invalid; about a syntax error there is nothing to add.
+        Err(errors) => match gqlgate_graphql::parse(query).map(|doc| check_depth(&doc, max_depth)) {
+            Ok(Err(too_deep)) => Err(Rejected::TooDeep(too_deep)),
+            _ => Err(Rejected::Invalid(errors)),
+        },
+    }
+}
+
+/// One operation, ready to run.
+pub(crate) struct Operation<'a> {
+    pub st: &'a State,
+    pub role: &'a RoleSchema,
+    pub id: &'a Arc<Identity>,
+    pub document: Arc<Document>,
+    /// Empty = none.
+    pub name: &'a str,
+    pub variables: Map,
+}
+
+/// database.query_timeout_seconds, or 30s.
+pub(crate) fn query_timeout(st: &State) -> Duration {
+    let seconds = u64::try_from(st.cfg.database.query_timeout_seconds).unwrap_or(0);
+    Duration::from_secs(if seconds > 0 { seconds } else { 30 })
+}
+
+/// Runs the operation in a fresh request context (the caller's identity, the
+/// query timeout, new relationship dataloaders, the response row budget and
+/// the cap on concurrent root fields) and appends the encoded result.
+///
+/// Dropping the future stops the execution, database statements included.
+pub(crate) async fn run(op: Operation<'_>, ext: &ContextExt, out: &mut Vec<u8>) {
+    let started = Instant::now();
+    let server = &op.st.cfg.server;
+    let tracker = Arc::new(ResponseTracker::new(u64::try_from(server.max_response_rows).unwrap_or(0)));
+    let context = ExecContext::builder()
+        .data(op.id.clone())
+        .data(tracker.clone())
+        .parallelism(usize::try_from(server.max_parallel_root_fields).unwrap_or(1));
+    let execution = execute(ExecParams {
+        schema: op.role.schema.clone(),
+        document: op.document,
+        operation_name: (!op.name.is_empty()).then(|| op.name.to_owned()),
+        variables: op.variables,
+        context: ext(context).build(),
+    });
+    let mut response = match tokio::time::timeout(query_timeout(op.st), execution).await {
+        Ok(response) => response,
+        Err(_) => timed_out(tracker.committed()),
+    };
+    if tracker.exceeded() {
+        limit_response(&mut response, tracker.committed());
+    }
+    log(op.st, &op.id.role, op.name, started, response.errors.len());
+    encode(&response, server.max_response_bytes, tracker.committed(), out);
+}
+
+/// The result of a request rejected before execution.
+pub(crate) fn reject(
+    st: &State,
+    role: &str,
+    operation: &str,
+    started: Instant,
+    errors: Vec<GqlError>,
+    out: &mut Vec<u8>,
+) {
+    log(st, role, operation, started, errors.len());
+    encode(&Response::from_errors(errors), st.cfg.server.max_response_bytes, false, out);
+}
+
+fn log(st: &State, role: &str, operation: &str, started: Instant, errors: usize) {
+    if st.cfg.server.debug {
+        tracing::debug!(role, operation, duration = ?started.elapsed(), errors, "graphql");
+    }
+}
+
+/// The result of an execution cut off by the query timeout. The message is
+/// the one clients of the Go gateway know; the code spares them from
+/// matching it. A mutation field that committed before the time ran out (its
+/// result is lost) must not look like one that failed.
+fn timed_out(committed: bool) -> Response {
+    let mut e = GqlError::new("context deadline exceeded");
+    let mut ext = Map::new();
+    ext.insert("code".into(), CODE_TIMEOUT.into());
+    if committed {
+        note_applied(&mut e.message, &mut ext);
+    }
+    e.extensions = Some(Arc::new(ext));
+    Response::from_errors(vec![e])
+}
+
+fn note_applied(message: &mut String, ext: &mut Map) {
+    message.push_str(MUTATION_APPLIED_NOTE);
+    ext.insert("mutation_applied".into(), true.into());
+}
+
+/// Turns a request that ran over server.max_response_rows into a failure:
+/// the partial data is dropped (one response_too_large error stays) unless a
+/// mutation already committed. Then the partial result is kept, and every
+/// response_too_large error says the mutation was applied: rows a mutation's
+/// result reads after its commit (relationships under `returning`) can go
+/// over, and null propagation can leave data null, so the error is the only
+/// sign of the write, and a client must not retry it.
+fn limit_response(response: &mut Response, committed: bool) {
+    let over = |e: &GqlError| e.code() == Some(CODE_RESPONSE_TOO_LARGE);
+    if committed {
+        for e in response.errors.iter_mut().filter(|e| over(e)) {
+            let mut ext = e.extensions.as_deref().cloned().unwrap_or_default();
+            note_applied(&mut e.message, &mut ext);
+            e.extensions = Some(Arc::new(ext));
+        }
+        return;
+    }
+    response.clear_data();
+    let mut seen = false;
+    response.errors.retain(|e| !over(e) || !std::mem::replace(&mut seen, true));
+}
+
+/// Appends the response as JSON, or a response_too_large error when it is
+/// longer than `max_bytes` (0 = unlimited).
+fn encode(response: &Response, max_bytes: i64, committed: bool, out: &mut Vec<u8>) {
+    let start = out.len();
+    response.write_json(out);
+    let size = out.len() - start;
+    match usize::try_from(max_bytes) {
+        Ok(max) if max > 0 && size > max => {
+            out.truncate(start);
+            write_too_large(size, max, committed, out);
+        }
+        _ => {}
+    }
+}
+
+/// The response sent instead of one over server.max_response_bytes.
+fn write_too_large(size: usize, limit: usize, committed: bool, out: &mut Vec<u8>) {
+    let mut message = format!(
+        "response too large: {size} bytes exceeds server.max_response_bytes ({limit}); ask for fewer rows or fields"
+    );
+    let mut ext = Map::new();
+    ext.insert("code".into(), CODE_RESPONSE_TOO_LARGE.into());
+    if committed {
+        note_applied(&mut message, &mut ext);
+    }
+    out.extend_from_slice(br#"{"data":null,"errors":[{"extensions":"#);
+    gqlgate_graphql::exec::write_json(&ext.into(), out);
+    out.extend_from_slice(br#","message":"#);
+    write_json_str(&message, out);
+    out.extend_from_slice(b"}]}");
+}
+
+#[cfg(test)]
+mod tests {
+    use gqlgate_graphql::exec::parse_json;
+    use gqlgate_graphql::{FieldError, Resolved};
+
+    use super::*;
+    use crate::tests::support::{field, run_query, schema};
+
+    fn json(response: &Response) -> String {
+        String::from_utf8(response.to_json()).unwrap()
+    }
+
+    /// An error of a deferred (batched) resolver keeps its code.
+    #[tokio::test]
+    async fn test_restore_extensions_from_thunk_errors() {
+        let coded =
+            field("Int", |_| Resolved::defer(async { Err(FieldError::coded(CODE_RESPONSE_TOO_LARGE, "too many")) }));
+        let plain = field("Int", |_| Resolved::defer(async { Err("plain".into()) }));
+        let s = schema(vec![("Query", vec![("coded", coded), ("plain", plain)])]);
+        let r = run_query(&s, "{ coded plain }").await;
+        assert_eq!(r.errors[0].code(), Some(CODE_RESPONSE_TOO_LARGE));
+        assert!(r.errors[1].extensions.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_limit_result() {
+        let limit_error = FieldError::coded(CODE_RESPONSE_TOO_LARGE, "limit");
+        let over = |e: &FieldError| {
+            let e = e.clone();
+            field("Int", move |_| Resolved::err(e.clone()))
+        };
+        let s = schema(vec![(
+            "Query",
+            vec![
+                ("posts", field("Int", |_| Resolved::ok(3))),
+                ("a", over(&limit_error)),
+                ("b", over(&limit_error)),
+                ("c", over(&"other".into())),
+            ],
+        )]);
+        let mut r = run_query(&s, "{ posts a b c }").await;
+        limit_response(&mut r, false);
+        assert!(!r.has_data());
+        let messages: Vec<_> = r.errors.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(messages, ["limit", "other"], "a query over the limit returns no data and one limit error");
+
+        let mut r = run_query(&s, "{ posts a b c }").await;
+        limit_response(&mut r, true);
+        assert!(r.has_data(), "a committed mutation's partial result must be kept");
+        // The limit errors say the write happened (data may be null after
+        // null propagation, so they are the only sign of it).
+        for e in &r.errors[..2] {
+            assert_eq!(e.message, "limit (the mutation itself was applied; do not retry it)");
+            assert_eq!(e.extensions.as_ref().unwrap().get("mutation_applied"), Some(&true.into()));
+        }
+        assert_eq!(r.errors[2].message, "other");
+        assert!(r.errors[2].extensions.is_none());
+        assert!(!limit_error.extensions.unwrap().contains_key("mutation_applied"), "a shared map was modified");
+    }
+
+    #[test]
+    fn test_too_large_body() {
+        let too_large = |committed| {
+            let mut out = b"prefix".to_vec();
+            write_too_large(5000, 100, committed, &mut out);
+            String::from_utf8(out.split_off(6)).unwrap()
+        };
+        assert_eq!(
+            too_large(false),
+            concat!(
+                r#"{"data":null,"errors":[{"extensions":{"code":"response_too_large"},"message":"#,
+                r#""response too large: 5000 bytes exceeds server.max_response_bytes (100); ask for fewer rows or fields"}]}"#
+            )
+        );
+        let v = parse_json(too_large(true).as_bytes()).unwrap();
+        let e = &v.key("errors").as_list().unwrap()[0];
+        assert!(e.key("message").as_str().unwrap().ends_with(MUTATION_APPLIED_NOTE));
+        assert_eq!(e.key("extensions").key("mutation_applied"), &true.into());
+        assert_eq!(e.key("extensions").key("code"), &CODE_RESPONSE_TOO_LARGE.into());
+    }
+
+    #[test]
+    fn encode_applies_the_byte_limit_to_the_result_alone() {
+        let r = Response::from_errors(vec![]);
+        for (max, want) in [(0, true), (-1, true), (13, true), (12, false)] {
+            let mut out = b"0123456789".to_vec();
+            encode(&r, max, false, &mut out);
+            assert_eq!(out == br#"0123456789{"data":null}"#, want, "{max}");
+            assert!(out.starts_with(b"0123456789{\"data\":null"));
+        }
+    }
+
+    #[test]
+    fn a_timeout_is_recognisable_and_tells_about_a_commit() {
+        assert_eq!(
+            json(&timed_out(false)),
+            r#"{"data":null,"errors":[{"message":"context deadline exceeded","locations":[],"extensions":{"code":"timeout"}}]}"#
+        );
+        assert_eq!(
+            json(&timed_out(true)),
+            concat!(
+                r#"{"data":null,"errors":[{"message":"context deadline exceeded (the mutation itself was applied; do not retry it)","#,
+                r#""locations":[],"extensions":{"code":"timeout","mutation_applied":true}}]}"#
+            )
+        );
+    }
+}
