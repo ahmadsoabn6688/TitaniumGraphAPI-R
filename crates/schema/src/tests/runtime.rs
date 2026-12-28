@@ -320,10 +320,7 @@ async fn typed_json_columns() {
         assert!(second.key("contacts").is_null() && !second.key("id").is_null());
         let third = &nodes(&r)[2];
         assert!(third.key("profile").is_null());
-        assert_eq!(
-            gqlgate_graphql::exec::to_json_string(third.key("contacts")),
-            r#"[{"city":"A"},null,{"city":"B"}]"#
-        );
+        assert_eq!(gqlgate_graphql::exec::to_json_string(third.key("contacts")), r#"[{"city":"A"},null,{"city":"B"}]"#);
 
         let mut got: Vec<&str> = r.errors.iter().map(|e| e.message.as_str()).collect();
         got.sort_unstable();

@@ -16,8 +16,7 @@ use gqlgate_db::DbError;
 use gqlgate_graphql::ast::Field;
 use gqlgate_graphql::gofmt::parse_float;
 use gqlgate_graphql::{
-    FieldDef, FieldError, InputValueDef, Map, ObjectDef, ResolveInfo, ResolveParams, Resolved, Resolver,
-    TypeDef, TypeRef, Value,
+    FieldDef, FieldError, Map, ObjectDef, ResolveInfo, ResolveParams, Resolved, Resolver, TypeDef, TypeRef, Value,
 };
 use gqlgate_rbac::Identity;
 use parking_lot::Mutex;
@@ -151,15 +150,15 @@ static AGG_FUNCS: [AggFunc; 13] = [
         Out::Float,
         "Sample standard deviation per numeric column (same as stddev_samp).",
     ),
+    func("stddev_pop", "STDDEV_POP(", is_stat_numeric, Out::Float, "Population standard deviation per numeric column."),
+    func("stddev_samp", "STDDEV_SAMP(", is_stat_numeric, Out::Float, "Sample standard deviation per numeric column."),
     func(
-        "stddev_pop",
-        "STDDEV_POP(",
+        "variance",
+        "VAR_SAMP(",
         is_stat_numeric,
         Out::Float,
-        "Population standard deviation per numeric column.",
+        "Sample variance per numeric column (same as var_samp).",
     ),
-    func("stddev_samp", "STDDEV_SAMP(", is_stat_numeric, Out::Float, "Sample standard deviation per numeric column."),
-    func("variance", "VAR_SAMP(", is_stat_numeric, Out::Float, "Sample variance per numeric column (same as var_samp)."),
     func("var_pop", "VAR_POP(", is_stat_numeric, Out::Float, "Population variance per numeric column."),
     func("var_samp", "VAR_SAMP(", is_stat_numeric, Out::Float, "Sample variance per numeric column."),
 ];
@@ -239,8 +238,10 @@ pub(crate) fn aggregate_types(rv: &RoleView, ti: &TableInfo) -> Vec<TypeDef> {
 
 /// The `<t>_aggregate` query field.
 pub(crate) fn aggregate_field(rv: &Arc<RoleView>, ti: &Arc<TableInfo>) -> FieldDef {
-    let desc =
-        format!("Aggregates over {} matching the filter (count/sum/avg/min/max/count_distinct/stddev/...).", ti.table.name);
+    let desc = format!(
+        "Aggregates over {} matching the filter (count/sum/avg/min/max/count_distinct/stddev/...).",
+        ti.table.name
+    );
     let (rv, table) = (rv.clone(), ti.clone());
     let resolver = Resolver::new(move |p| {
         let id = match identity(p.ctx) {
@@ -249,11 +250,11 @@ pub(crate) fn aggregate_field(rv: &Arc<RoleView>, ti: &Arc<TableInfo>) -> FieldD
         };
         let (rv, ti, args) = (rv.clone(), table.clone(), p.args.clone());
         let req = AggRequest::collect(&ti, &p.info);
-        Resolved::defer(async move { rv.run_aggregate(&ti, &id, args.get("where").and_then(Value::as_map), &req).await })
+        Resolved::defer(
+            async move { rv.run_aggregate(&ti, &id, args.get("where").and_then(Value::as_map), &req).await },
+        )
     });
-    FieldDef::new(TypeRef::Named(ti.aggregate_name()).non_null(), resolver)
-        .describe(desc)
-        .arg("where", ti.where_arg())
+    FieldDef::new(TypeRef::Named(ti.aggregate_name()).non_null(), resolver).describe(desc).arg("where", ti.where_arg())
 }
 
 /// The aggregates a query actually selected.
@@ -553,9 +554,9 @@ fn rel_aggregate(
     };
     let sig = site.loader.enqueue(key);
     let ctx = p.ctx.clone();
-    Ok(Resolved::defer(async move {
-        Ok(site.loader.fetch(&ctx, &sig).await?.unwrap_or_else(|| site.req.empty_result()))
-    }))
+    Ok(Resolved::defer(
+        async move { Ok(site.loader.fetch(&ctx, &sig).await?.unwrap_or_else(|| site.req.empty_result())) },
+    ))
 }
 
 /// A COUNT result; 0 for anything that is not a number.

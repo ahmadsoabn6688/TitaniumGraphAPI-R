@@ -68,13 +68,7 @@ fn coerce_json(shape: &JsonTypeRef, v: &Value, place: &str) -> Result<Value, Fie
 }
 
 /// `path` holds the list indexes from `place` down to `v`.
-fn coerce(
-    name: &str,
-    lists: usize,
-    v: &Value,
-    place: &str,
-    path: &mut Vec<usize>,
-) -> Result<Value, FieldError> {
+fn coerce(name: &str, lists: usize, v: &Value, place: &str, path: &mut Vec<usize>) -> Result<Value, FieldError> {
     let fits = match (name, v) {
         (_, Value::Null) => return Ok(Value::Null),
         _ if lists > 0 => match v {
@@ -170,7 +164,11 @@ mod tests {
         for (ty, stored, want) in [
             ("Int", "3", Ok("3")),
             ("Int", "3.0", Ok("3")),
-            ("Int", "3e10", Err("f: the stored JSON holds a number outside the 32-bit Int range where an Int is declared")),
+            (
+                "Int",
+                "3e10",
+                Err("f: the stored JSON holds a number outside the 32-bit Int range where an Int is declared"),
+            ),
             ("Int", "1.5", Err("f: the stored JSON holds a fractional number where an Int is declared")),
             ("Int", r#""3""#, Err("f: the stored JSON holds a string where an Int is declared")),
             ("Int", "null", Ok("null")),
@@ -203,9 +201,19 @@ mod tests {
     fn one_bad_element_does_not_discard_the_list() {
         for (ty, stored, path, want) in [
             ("[[Int]]", "[1, [2]]", &[0][..], "f[0]: the stored JSON holds a number where a list [Int] is declared"),
-            ("[[Int]]", r#"[[2], [2, "x"]]"#, &[1, 1], "f[1][1]: the stored JSON holds a string where an Int is declared"),
+            (
+                "[[Int]]",
+                r#"[[2], [2, "x"]]"#,
+                &[1, 1],
+                "f[1][1]: the stored JSON holds a string where an Int is declared",
+            ),
             ("[String]", r#"["a", 2, "c"]"#, &[1], "f[1]: the stored JSON holds a number where a String is declared"),
-            ("[Thing]", r#"[{}, "oops"]"#, &[1], "f[1]: the stored JSON holds a string where an object Thing is declared"),
+            (
+                "[Thing]",
+                r#"[{}, "oops"]"#,
+                &[1],
+                "f[1]: the stored JSON holds a string where an object Thing is declared",
+            ),
         ] {
             let list = coerce_json(&shape(ty), &json(stored), "f").expect("the list itself must not fail");
             let mut errors = Vec::new();

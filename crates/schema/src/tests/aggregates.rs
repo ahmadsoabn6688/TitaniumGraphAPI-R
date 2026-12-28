@@ -13,7 +13,14 @@ fn forum() -> Catalog {
     let mut users = Table::new(
         "users",
         false,
-        vec![pk("id", "bigint"), str("name"), str("email"), big("manager_id"), str("secret"), col("is_public", "tinyint")],
+        vec![
+            pk("id", "bigint"),
+            str("name"),
+            str("email"),
+            big("manager_id"),
+            str("secret"),
+            col("is_public", "tinyint"),
+        ],
     );
     users.foreign_keys = vec![fk("fk_users_manager", "users", "manager_id", "users", "id")];
     let mut posts = Table::new(
@@ -78,11 +85,9 @@ async fn result_shape() {
 
 #[tokio::test]
 async fn count_types() {
-    for (rest, want) in [
-        ("", "Int!"),
-        ("schema_gen: {count_type: Int}", "Int!"),
-        ("schema_gen: {count_type: BigInt}", "BigInt!"),
-    ] {
+    for (rest, want) in
+        [("", "Int!"), ("schema_gen: {count_type: Int}", "Int!"), ("schema_gen: {count_type: BigInt}", "BigInt!")]
+    {
         let g = forum_gate(WITH_DELETE, rest).await;
         assert_eq!(type_of(&g, "posts_aggregate_result", "count"), want);
         assert_eq!(type_of(&g, "posts_connection", "total_count"), want);
@@ -124,8 +129,8 @@ async fn nested_fields() {
     assert!(field(g.schema("r"), "posts", "comments_aggregate").is_none());
 
     // The result follows the child's column permissions.
-    let g =
-        forum_gate(r#"{"*": {select: true}, posts: {select: {allow: true, columns: [id, author_id, title]}}}"#, "").await;
+    let g = forum_gate(r#"{"*": {select: true}, posts: {select: {allow: true, columns: [id, author_id, title]}}}"#, "")
+        .await;
     assert!(field(g.schema("r"), "posts_max_fields", "body").is_none());
 }
 

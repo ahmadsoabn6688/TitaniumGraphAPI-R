@@ -31,8 +31,8 @@ use gqlgate_config::{
 use gqlgate_db::Db;
 use gqlgate_graphql::gofmt::{format_value, parse_float};
 use gqlgate_graphql::{
-    ExecContext, FieldDef, FieldError, InputObjectDef, InputValueDef, Map, Resolved, Resolver, Row, ScalarDef, TypeDef, TypeRef,
-    Value,
+    ExecContext, FieldDef, FieldError, InputObjectDef, InputValueDef, Map, Resolved, Resolver, Row, ScalarDef, TypeDef,
+    TypeRef, Value,
 };
 use gqlgate_rbac::{Identity, OpAccess, TableAccess, resolve_native};
 
@@ -43,8 +43,8 @@ use crate::limits::count_rows;
 use crate::model::{CatalogModel, RootSpec, TableModel, keyable_column};
 use crate::names::{Namespace, graphql_name};
 use crate::read::{
-    CountFn, PageRequest, connection_type, page_input_args, rbac_cond, read_key_not_null, read_key_order, rows_value, select_list,
-    where_arg,
+    CountFn, PageRequest, connection_type, page_input_args, rbac_cond, read_key_not_null, read_key_order, rows_value,
+    select_list, where_arg,
 };
 use crate::relations::{Tables, resolve_relations};
 use crate::runtime::{NativeInfo, Projection, RoleView, Shared, TableInfo, identity};
@@ -207,8 +207,7 @@ fn declared_args(nq: &NativeQuery) -> Result<Vec<NativeArg>, String> {
         let Some(a) = a else { return Err(format!(".arguments.{an}: type is required")) };
         let (sn, required) = parse_scalar_type(&a.r#type);
         let scalar = scalar_by_name(sn).filter(|_| NATIVE_ARG_SCALARS.contains(&sn));
-        let scalar =
-            scalar.ok_or_else(|| format!(".arguments.{an}: type {} is not supported", quote(&a.r#type)))?;
+        let scalar = scalar.ok_or_else(|| format!(".arguments.{an}: type {} is not supported", quote(&a.r#type)))?;
         args.push(NativeArg { name: an.as_str().into(), scalar, required, description: a.description.clone() });
     }
     Ok(args)
@@ -422,9 +421,9 @@ async fn verify_native_filter(
     }
     let (q, args) = nm.sample();
     let q = format!("SELECT 1 FROM ({q}\n) AS {} WHERE ({condition}) LIMIT 0", quote_ident(NATIVE_ALIAS));
-    let result = check_query(db, shared.timeout, &q, &args).await.map_err(|e| {
-        format!("role {}, native query {}: verifying the filter: {e}", quote(role), quote(&nm.name))
-    });
+    let result = check_query(db, shared.timeout, &q, &args)
+        .await
+        .map_err(|e| format!("role {}, native query {}: verifying the filter: {e}", quote(role), quote(&nm.name)));
     checks.0.insert(key, result.clone());
     result
 }
@@ -556,9 +555,7 @@ fn list_field(rv: &Arc<RoleView>, ni: &Arc<NativeInfo>) -> FieldDef {
             Ok(rows_value(rows))
         })
     });
-    let field = FieldDef::new(ni.ti.rows_type(), resolver)
-        .describe(desc)
-        .deprecate(&spec.deprecated);
+    let field = FieldDef::new(ni.ti.rows_type(), resolver).describe(desc).deprecate(&spec.deprecated);
     let limit = "Max rows (defaults to default_page_size, clamped to max_page_size).";
     ni.common_args(field).arg("limit", InputValueDef::new(TypeRef::named("Int")).describe(limit))
 }
@@ -641,7 +638,8 @@ impl RoleView {
     /// filter, plus extra conditions.
     fn native_where(&self, r: &NativeRead, extra: [Option<Condition>; 2]) -> Result<Condition, FieldError> {
         let ti = &r.ni.ti;
-        let user = r.where_.as_ref().map(|w| self.where_sql_on(ti, w, &r.id, &quote_ident(NATIVE_ALIAS))).transpose()?;
+        let user =
+            r.where_.as_ref().map(|w| self.where_sql_on(ti, w, &r.id, &quote_ident(NATIVE_ALIAS))).transpose()?;
         let filter = rbac_cond(self.select_access(ti)?, &r.id)?;
         Ok(combine([user, filter].into_iter().chain(extra)))
     }
@@ -790,7 +788,8 @@ mod tests {
         let mut c = col("d", "bigint");
         declare_column_type(&mut c, "Decimal");
         assert_eq!(c.column_type, "decimal");
-        for scalar in ["String", "Int", "BigInt", "Float", "Boolean", "Decimal", "Date", "DateTime", "JSON", "Bytes", "Vector"]
+        for scalar in
+            ["String", "Int", "BigInt", "Float", "Boolean", "Decimal", "Date", "DateTime", "JSON", "Bytes", "Vector"]
         {
             let mut c = col("x", "int");
             declare_column_type(&mut c, scalar);

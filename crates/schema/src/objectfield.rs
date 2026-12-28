@@ -140,7 +140,8 @@ impl Hook {
             }
             ObjectFieldResolver::Batch(run) => {
                 let run = run.clone();
-                let key = loader_key("field", &format!("{}.{}", self.field.table, self.field.name), &args_signature(&args));
+                let key =
+                    loader_key("field", &format!("{}.{}", self.field.table, self.field.name), &args_signature(&args));
                 let batcher = ctx.scoped::<LoaderSet>().get_or_create(key, || FieldBatcher::new(label(&self.field)));
                 let ticket = batcher.add(row);
                 Resolved::defer(async move {

@@ -482,7 +482,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn datetimes() {
         for (input, want) in [

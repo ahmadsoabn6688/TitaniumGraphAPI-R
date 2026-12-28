@@ -15,3 +15,8 @@ hex.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+
+# hex and sha2 are here for avatar.rs.sample, so that renaming a sample is all
+# it takes to enable it.
+[lints.cargo]
+unused_dependencies = "allow"

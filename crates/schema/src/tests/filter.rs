@@ -295,10 +295,7 @@ async fn hidden_targets_cannot_be_reached() {
     // relationship either.
     let g = build(&role("users: {select: {allow: true, columns: [id, name]}}")).await;
     assert!(offers(&g, "posts", "author") && !offers(&g, "users", "secret"));
-    assert_eq!(
-        refused(&g, "posts", r#"{"author": {"secret": {"_eq": "x"}}}"#),
-        r#"unknown filter column "secret""#
-    );
+    assert_eq!(refused(&g, "posts", r#"{"author": {"secret": {"_eq": "x"}}}"#), r#"unknown filter column "secret""#);
 
     // The local join column is not readable: neither navigable nor filterable.
     let g = build(&role("posts: {select: {allow: true, columns: [id, title]}}")).await;
@@ -391,10 +388,9 @@ async fn relationship_filters_need_filterable_join_columns() {
 
     // Naming the relationship while hiding its join column fails the build; a
     // wildcard rule just withholds it.
-    let err = build_err(&role(
-        "posts: {select: {allow: true, filterable_columns: [id], filter_relationships: [author]}}",
-    ))
-    .await;
+    let err =
+        build_err(&role("posts: {select: {allow: true, filterable_columns: [id], filter_relationships: [author]}}"))
+            .await;
     assert!(err.contains(r#"join column "author_id""#), "{err}");
     let g = build(
         "roles: {r: {tables: {\"*\": {select: {allow: true, filterable_columns: [id, name], \
@@ -464,8 +460,7 @@ async fn custom_operators_extend_the_surface() {
     assert!(has("String_comparison_exp", "_len_gt") && has("String_comparison_exp", "_between_len"));
     assert!(!has("String_comparison_exp", "_year_eq") && has("Date_comparison_exp", "_year_eq"));
     assert_eq!(input_type(&g, "String_comparison_exp", "_len_gt"), "Int");
-    let (sql, args) =
-        compiled(&g, "posts", r#"{"title": {"_between_len": 3}, "author": {"name": {"_len_gt": 2}}}"#);
+    let (sql, args) = compiled(&g, "posts", r#"{"title": {"_between_len": 3}, "author": {"name": {"_len_gt": 2}}}"#);
     assert_eq!(
         sql,
         "EXISTS (SELECT 1 FROM `appdb`.`users` AS `__gqlgate_r1` WHERE `__gqlgate_r1`.`id` = \
@@ -473,10 +468,7 @@ async fn custom_operators_extend_the_surface() {
          (CHAR_LENGTH(`title`) BETWEEN ? AND ? * 2)"
     );
     assert_eq!(args, [Value::Int(2), Value::Int(3), Value::Int(3)]);
-    assert_eq!(
-        refused(&g, "posts", r#"{"title": {"_len_gt": null}}"#),
-        "title._len_gt: null is not a valid argument"
-    );
+    assert_eq!(refused(&g, "posts", r#"{"title": {"_len_gt": null}}"#), "title._len_gt: null is not a valid argument");
 
     // They obey allow-lists like built-in ones.
     let yaml = CUSTOM_OPERATORS.to_string() + &role("posts: {select: {allow: true, filter_operators: [_eq]}}");

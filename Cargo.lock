@@ -747,17 +747,14 @@ dependencies = [
 name = "gqlgate-schema"
 version = "1.0.0"
 dependencies = [
- "async-trait",
  "base64 0.22.1",
  "chrono",
  "futures",
- "gqlgate-auth",
  "gqlgate-catalog",
  "gqlgate-config",
  "gqlgate-db",
  "gqlgate-graphql",
  "gqlgate-rbac",
- "hex",
  "indexmap",
  "parking_lot",
  "serde_json",

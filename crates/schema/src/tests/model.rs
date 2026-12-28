@@ -207,7 +207,8 @@ fn join_compatibility() {
         let why = join_mismatch(&a, &b);
         assert_eq!(why.is_none(), ok, "{} {} / {} {}: {why:?}", a.column_type, a.collation, b.column_type, b.collation);
     }
-    let why = join_mismatch(&bin("varchar(10)"), &text("varchar(10)", "utf8mb4", "utf8mb4_general_ci")).expect("mismatch");
+    let why =
+        join_mismatch(&bin("varchar(10)"), &text("varchar(10)", "utf8mb4", "utf8mb4_general_ci")).expect("mismatch");
     assert!(why.contains("utf8mb4_bin") && why.contains("utf8mb4_general_ci"), "{why}");
 }
 

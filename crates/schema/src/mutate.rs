@@ -125,9 +125,10 @@ impl RoleView {
 
     fn unknown_outcome(&self, err: &dyn std::fmt::Display) -> FieldError {
         tracing::error!(role = &*self.role, err = %err, "commit outcome unknown");
-        let mut message = "the connection to the database failed while the mutation was being committed: it may or may \
+        let mut message =
+            "the connection to the database failed while the mutation was being committed: it may or may \
                            not have been applied; check before retrying it"
-            .to_owned();
+                .to_owned();
         if self.shared.cfg.server.debug {
             message = format!("{message} ({err})");
         }
@@ -222,8 +223,7 @@ impl RoleView {
         let mut keys = Vec::new();
         for row in rows {
             let (cols, args) = in_column_order(table, row);
-            let sql =
-                format!("INSERT INTO {target} ({}) VALUES ({})", quoted_list(&cols), placeholders(args.len()));
+            let sql = format!("INSERT INTO {target} ({}) VALUES ({})", quoted_list(&cols), placeholders(args.len()));
             let res = self.exec(tx, &sql, &args).await?;
             affected += res.affected;
             if !need_keys {
@@ -599,15 +599,12 @@ impl RoleView {
         // The key columns ride along (they may be unreadable for the role) to
         // put the rows back in key order.
         let (list, extra) = select_list(proj);
-        let select = format!(
-            "SELECT {list}, {} FROM {} WHERE ",
-            quoted_list(key_cols),
-            self.qualified(&ti.table)
-        );
+        let select = format!("SELECT {list}, {} FROM {} WHERE ", quoted_list(key_cols), self.qualified(&ti.table));
         for chunk in chunk_keys(keys, key_cols.len()) {
             let cond = combine([Some(in_condition(key_cols, chunk)), filter.clone()]);
             let sql = format!("{select}{}", cond.sql);
-            let (rows, mut raw_keys) = self.scan_rows(tx.into(), proj, extra + key_cols.len(), &sql, &cond.args).await?;
+            let (rows, mut raw_keys) =
+                self.scan_rows(tx.into(), proj, extra + key_cols.len(), &sql, &cond.args).await?;
             raw_keys.iter_mut().for_each(|k| drop(k.drain(..extra)));
             count_rows(ctx, rows.len())?;
             out.extend(order_by_keys(chunk, rows, &raw_keys));

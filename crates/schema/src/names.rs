@@ -31,9 +31,8 @@ pub(crate) fn graphql_name(raw: &str) -> String {
 /// Every scalar name that can appear in a generated schema, the GraphQL
 /// builtins included. Reserves their names (and their comparison types)
 /// against colliding table-derived type names.
-const SCALAR_TYPE_NAMES: [&str; 12] = [
-    "String", "Int", "Float", "Boolean", "ID", "BigInt", "Decimal", "DateTime", "Date", "JSON", "Bytes", "Vector",
-];
+const SCALAR_TYPE_NAMES: [&str; 12] =
+    ["String", "Int", "Float", "Boolean", "ID", "BigInt", "Decimal", "DateTime", "Date", "JSON", "Bytes", "Vector"];
 
 /// The reserved names of a catalog.
 #[derive(Debug, Default)]
@@ -143,14 +142,12 @@ fn in_order<'a>(cat: &'a Catalog, m: &'a CatalogModel) -> impl Iterator<Item = (
 pub(crate) fn reserve_names(cat: &Catalog, m: &CatalogModel) -> Result<NameReservation, String> {
     check_duplicates(cat, m)?;
 
-    let builtin = |names: &[&str]| -> Namespace {
-        names.iter().map(|&n| (n.into(), "(built-in)".to_owned())).collect()
-    };
+    let builtin =
+        |names: &[&str]| -> Namespace { names.iter().map(|&n| (n.into(), "(built-in)".to_owned())).collect() };
     let mut query_fields = builtin(&["_role"]);
     let mut mutation_fields = Namespace::new();
     // The global type namespace starts with the fixed and scalar type names.
-    let mut types =
-        builtin(&["Query", "Mutation", "order_by", "mutation_response", "page_info", "vector_metric"]);
+    let mut types = builtin(&["Query", "Mutation", "order_by", "mutation_response", "page_info", "vector_metric"]);
     for s in SCALAR_TYPE_NAMES {
         types.insert(s.into(), "(built-in scalar)".into());
         types.insert(format!("{s}_comparison_exp").into(), "(built-in)".into());
@@ -171,9 +168,7 @@ pub(crate) fn reserve_names(cat: &Catalog, m: &CatalogModel) -> Result<NameReser
             query_of.push(tm.root_name(config::ROOT_LIST));
         }
         // A nearest-neighbor query field per vector column.
-        query_of.extend(
-            tm.table.columns.iter().filter(|c| c.data_type == "vector").map(|c| tm.nearest_field(&c.name)),
-        );
+        query_of.extend(tm.table.columns.iter().filter(|c| c.data_type == "vector").map(|c| tm.nearest_field(&c.name)));
         for f in &query_of {
             claim(&mut query_fields, f, tn, "query field")?;
         }
@@ -236,8 +231,7 @@ pub(crate) fn reserve_names(cat: &Catalog, m: &CatalogModel) -> Result<NameReser
         let name = if tm.list_explicit {
             Some(name)
         } else if let Some(other) = query_fields.get(&name) {
-            r.skipped
-                .push(format!("query field {} for the list of {tn} (already used by {other})", quote(&name)));
+            r.skipped.push(format!("query field {} for the list of {tn} (already used by {other})", quote(&name)));
             None
         } else {
             query_fields.insert(name.clone(), format!("table {tn}"));

@@ -131,7 +131,11 @@ impl Gate {
     /// Runs a query that must succeed; returns its data as JSON (keys in
     /// selection order).
     pub async fn data(&self, role: &str, query: &str) -> String {
-        let mut r = self.run(role, query).await;
+        self.data_with(role, query, "{}").await
+    }
+    /// [`Gate::data`] with variables (a JSON object).
+    pub async fn data_with(&self, role: &str, query: &str, variables: &str) -> String {
+        let mut r = self.run_with(role, &format!(r#"{{"sub": "u-{role}"}}"#), query, variables).await;
         assert!(r.errors.is_empty(), "{query}\n{}", messages(&r));
         let mut out = Vec::new();
         r.take_data().expect("data").write_json(&mut out);

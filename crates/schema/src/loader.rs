@@ -215,9 +215,10 @@ impl KeyIndex {
         missing: &[(usize, Value)],
         weights: &mut Weights,
     ) -> Result<(), FieldError> {
-        let exprs = missing.iter().filter_map(|(i, _)| self.cols.get(*i)).map(|c| {
-            format!("WEIGHT_STRING(CONVERT(? USING {}) COLLATE {})", c.charset, c.collation)
-        });
+        let exprs = missing
+            .iter()
+            .filter_map(|(i, _)| self.cols.get(*i))
+            .map(|c| format!("WEIGHT_STRING(CONVERT(? USING {}) COLLATE {})", c.charset, c.collation));
         let sql = format!("SELECT {}", exprs.collect::<Vec<_>>().join(", "));
         let args: Vec<Value> = missing.iter().map(|(_, v)| v.clone()).collect();
         rv.log_sql(&sql, &args);
@@ -632,9 +633,13 @@ mod tests {
         // Beyond 2^53 a float cannot stand for one integer.
         assert_ne!(sig(Value::Float(9_007_199_254_740_994.0)), sig(Value::Int(9_007_199_254_740_994)));
         assert_ne!(KeySig::of(&["a".into(), "bc".into()]), KeySig::of(&["ab".into(), "c".into()]));
-        for (a, b, equal) in
-            [("1.50", "1.5", true), ("0.0", "0", true), ("-0.50", "-.5", true), ("10", "1", false), ("100", "1e2", false)]
-        {
+        for (a, b, equal) in [
+            ("1.50", "1.5", true),
+            ("0.0", "0", true),
+            ("-0.50", "-.5", true),
+            ("10", "1", false),
+            ("100", "1e2", false),
+        ] {
             assert_eq!(plain_decimal(a) == plain_decimal(b), equal, "{a} {b}");
         }
     }
@@ -668,9 +673,8 @@ mod tests {
         let index = KeyIndex::new(g.table("r", "users"), &["email"]).expect("known column");
         assert_eq!(index.weight_exprs(), ["WEIGHT_STRING(`email`)"]);
         let keys: Vec<Vec<Value>> = ["a@x", "A@X", "b@x ", "c@x"].map(|k| vec![k.into()]).into();
-        let mut rows: Vec<RowKey> = ["A@x", "b@X", "d@x", "a@x"]
-            .map(|e| RowKey { vals: vec![e.into()], weights: vec![weight(e)] })
-            .into();
+        let mut rows: Vec<RowKey> =
+            ["A@x", "b@X", "d@x", "a@x"].map(|e| RowKey { vals: vec![e.into()], weights: vec![weight(e)] }).into();
         rows.push(RowKey { vals: vec![Value::Null], weights: vec![Value::Null] });
         let mut weights = index.known_weights(&rows);
         // Only keys no row spells the same way need a question.

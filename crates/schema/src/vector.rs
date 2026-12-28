@@ -110,10 +110,7 @@ fn nearest_field(rv: &Arc<RoleView>, ti: &Arc<TableInfo>, col: &Arc<Column>) -> 
             "Rows of {} ordered by vector distance of {} to `to` (nearest first).",
             ti.table.name, col.name
         ))
-        .arg(
-            "to",
-            InputValueDef::new(TypeRef::named("Vector").non_null()).describe("Query vector, e.g. \"[1,2,3]\"."),
-        )
+        .arg("to", InputValueDef::new(TypeRef::named("Vector").non_null()).describe("Query vector, e.g. \"[1,2,3]\"."))
         .arg(
             "metric",
             InputValueDef::new(TypeRef::named("vector_metric")).describe("Distance metric (default COSINE)."),

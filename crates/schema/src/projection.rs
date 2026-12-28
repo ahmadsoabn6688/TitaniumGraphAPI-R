@@ -17,12 +17,15 @@ use crate::runtime::{Projection, RoleView, TableInfo};
 /// How many operations a role remembers the projections of.
 const MAX_CACHED: usize = 512;
 
+/// Keyed by the document's address; the weak pointer tells a reused address apart.
+type ProjectionEntries = HashMap<usize, (Weak<OperationDefinition>, Arc<Selections>)>;
+
 /// The projections of recently executed operations. A parsed document is
 /// shared by every request that sends it (and every tick of a subscription),
 /// so its walk is done once, not once per request. Entries do not keep the
 /// document alive.
 #[derive(Default)]
-pub(crate) struct ProjectionCache(Mutex<HashMap<usize, (Weak<OperationDefinition>, Arc<Selections>)>>);
+pub(crate) struct ProjectionCache(Mutex<ProjectionEntries>);
 
 /// What one operation selects.
 struct Selections {

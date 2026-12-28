@@ -59,6 +59,8 @@ pub(crate) type PollIntervals = BTreeMap<Arc<str>, Duration>;
 
 /// One role's schema together with the view its resolvers work on.
 pub(crate) struct BuiltRole {
+    /// Read by the unit tests, which inspect what each role was given.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub view: Arc<RoleView>,
     pub schema: Schema,
     pub poll_intervals: PollIntervals,
@@ -475,9 +477,7 @@ fn add_types(rv: &Arc<RoleView>, def: &mut SchemaDef) -> Result<(), String> {
     }
     for ni in rv.natives_in_order() {
         def.add(TypeDef::Object(object_type(rv, &ni.ti)?));
-        for t in
-            bool_exp_types(rv, &ni.ti).map_err(|e| format!("native query {}: {e}", quote(&ni.ti.table.name)))?
-        {
+        for t in bool_exp_types(rv, &ni.ti).map_err(|e| format!("native query {}: {e}", quote(&ni.ti.table.name)))? {
             def.add(t);
         }
     }

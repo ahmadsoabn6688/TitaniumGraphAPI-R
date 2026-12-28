@@ -56,9 +56,7 @@ fn classify(number: u16) -> (&'static str, &'static str) {
         3819 => (CODE_CHECK_VIOLATION, "check constraint violated"),
         1205 => (CODE_CONFLICT, "lock wait timeout: the rows are locked by another transaction; retry the request"),
         1213 => (CODE_CONFLICT, "deadlock with a concurrent transaction; retry the request"),
-        8002 | 8022 | 9007 => {
-            (CODE_CONFLICT, "write conflict with a concurrent transaction; retry the request")
-        }
+        8002 | 8022 | 9007 => (CODE_CONFLICT, "write conflict with a concurrent transaction; retry the request"),
         8028 => (CODE_CONFLICT, "the table definition changed during the transaction; retry the request"),
         _ => (CODE_DATABASE_ERROR, GENERIC),
     }

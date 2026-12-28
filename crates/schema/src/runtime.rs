@@ -156,10 +156,10 @@ impl RoleView {
         format!("{}.{}", quote_ident(&self.shared.catalog.schema_name), quote_ident(&t.name))
     }
     pub fn default_page_size(&self) -> i64 {
-        self.shared.cfg.schema_gen.default_page_size as i64
+        self.shared.cfg.schema_gen.default_page_size
     }
     pub fn max_page_size(&self) -> i64 {
-        self.shared.cfg.schema_gen.max_page_size as i64
+        self.shared.cfg.schema_gen.max_page_size
     }
 }
 

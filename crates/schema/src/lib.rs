@@ -25,9 +25,9 @@ mod scalars;
 mod sql;
 mod subscription;
 #[cfg(test)]
-mod testutil;
-#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod testutil;
 mod vector;
 
 pub use builder::{Built, Options, build};

@@ -1,13 +1,15 @@
 //! Connections, relationship loading and vector search on TiDB: responses,
 //! and how many statements they take.
 
-use gqlgate_db::Db;
 use gqlgate_graphql::Value;
 
+use super::sqllog::{SqlLog, Statement};
 use crate::hooks::Hooks;
 use crate::testutil::{Gate, gate_on, has_query, json, messages, with_db, with_gate};
 
-const READ_ALL: &str = "roles: {r: {tables: {\"*\": {select: true}}}}";
+/// server.debug: the statements are logged, so that tests can count them.
+const READ_ALL: &str = "server: {debug: true}
+roles: {r: {tables: {\"*\": {select: true}}}}";
 
 /// The response data, compared as JSON values (key order is the document's).
 async fn check(g: &Gate, query: &str, want: &str) {
@@ -21,14 +23,12 @@ async fn error(g: &Gate, query: &str) -> String {
     messages(&r)
 }
 
-/// How often statements containing `text` ran on the test's database, by the
-/// server's own statistics (normalized: `?` for values, lower case).
-async fn executions(db: &Db, text: &str) -> i64 {
-    let sql = "SELECT CAST(COALESCE(SUM(exec_count), 0) AS SIGNED) FROM information_schema.statements_summary
-               WHERE schema_name = DATABASE() AND digest_text LIKE CONCAT('%', ?, '%')
-                 AND digest_text NOT LIKE '%statements_summary%'";
-    let found = db.query(sql, &[text.into()]).await.expect("statement statistics");
-    found.rows.first().and_then(|r| r.first()).and_then(Value::as_i64).expect("a count")
+/// How many of these logged statements contain `text`, ignoring case. The
+/// gateway's own log is exact; TiDB's statement summary is not, since it keeps
+/// a bounded number of statements and evicts the rest on a busy server.
+fn executions(seen: &[Statement], text: &str) -> usize {
+    let text = text.to_lowercase();
+    seen.iter().filter(|s| s.sql.to_lowercase().contains(&text)).count()
 }
 
 /// Walks a connection to its end; returns every node and the number of pages.
@@ -97,6 +97,7 @@ async fn nested_lists_are_paged_per_parent() {
 #[tokio::test]
 async fn a_level_of_relationships_is_one_query() {
     with_gate(BLOG, READ_ALL, |g| async move {
+        let log = SqlLog::start();
         // The same recursive field at every depth, plus both directions.
         check(
             &g,
@@ -111,11 +112,11 @@ async fn a_level_of_relationships_is_one_query() {
                  {"author": {"name": "Ada"}}, {"author": {"name": "Bob"}}]}}"#,
         )
         .await;
-        let db = g.db.clone().expect("a database");
         // Managers of all four users at once; those of the managers are known
         // by then. Then the posts' authors, and one window for the reports.
-        assert_eq!(executions(&db, "`users` where `id` in").await, 2);
-        assert_eq!(executions(&db, "row_number").await, 1);
+        let seen = log.take();
+        assert_eq!(executions(&seen, "`users` where (`id` in"), 2);
+        assert_eq!(executions(&seen, "row_number"), 1);
     })
     .await;
 }
@@ -130,12 +131,19 @@ async fn connections_page_and_count() {
 
         // Only the count is asked for: no page is read, but the arguments are
         // still checked.
-        let db = g.db.clone().expect("a database");
-        let before = executions(&db, "order by `id` limit").await;
+        let log = SqlLog::start();
         check(&g, "{ posts_connection(where: {score: {_gt: 4}}) { total_count } }", r#"{"posts_connection": {"total_count": 3}}"#).await;
-        assert_eq!(executions(&db, "order by `id` limit").await, before);
+        assert_eq!(executions(&log.take(), "order by `id` limit"), 0);
         assert_eq!(error(&g, r#"{ posts_connection(after: "x") { total_count } }"#).await, "invalid cursor");
-        assert_eq!(error(&g, "{ posts_connection(where: {id: {_eq: null}}) { total_count } }").await, "id._eq: null is not a valid comparison value, use _is_null");
+        // As in the Go version: there is no null literal, and a null
+        // comparison value from a variable leaves the comparison out, so the
+        // filter matches every row the role may read.
+        assert!(error(&g, "{ posts_connection(where: {id: {_eq: null}}) { total_count } }").await.contains("Unexpected Name \"null\""));
+        let all = json(r#"{"posts_connection": {"total_count": 6}}"#);
+        let q = "query($w: posts_bool_exp) { posts_connection(where: $w) { total_count } }";
+        assert_eq!(json(&g.data_with("r", q, r#"{"w": {"id": {"_eq": null}}}"#).await), all);
+        let q = "query($v: BigInt) { posts_connection(where: {id: {_eq: $v}}) { total_count } }";
+        assert_eq!(json(&g.data_with("r", q, r#"{"v": null}"#).await), all);
         assert_eq!(error(&g, "{ posts_connection(first: -1) { nodes { id } } }").await, "first must be >= 0");
 
         // A cursor only fits the filter it came from.
@@ -266,9 +274,11 @@ tables:
 /// same, in one query, and its value is not revealed.
 #[tokio::test]
 async fn unreadable_join_columns_are_batched_and_stay_hidden() {
-    let yaml = "roles: {r: {tables: {users: {select: true},
+    let yaml = "server: {debug: true}
+roles: {r: {tables: {users: {select: true},
         posts: {select: {allow: true, columns: [title], filter: \"score > 1\"}}}}}";
     with_gate(BLOG, yaml, |g| async move {
+        let log = SqlLog::start();
         check(
             &g,
             "{ users_connection { nodes { name posts { title __typename } } } }",
@@ -279,14 +289,23 @@ async fn unreadable_join_columns_are_batched_and_stay_hidden() {
                 {"name": "Cyd", "posts": [{"title": "f", "__typename": "posts"}]}, {"name": "Dan", "posts": []}]}}"#,
         )
         .await;
-        assert_eq!(executions(g.db.as_ref().expect("a database"), "`posts`").await, 1);
+        assert_eq!(executions(&log.take(), "`posts`"), 1);
         assert!(error(&g, "{ users_connection { nodes { posts { author_id } } } }").await.contains("author_id"));
-        assert!(error(&g, "{ users_connection { nodes { posts(order_by: [{score: asc}]) { title } } } }").await.contains("score"));
+        assert!(
+            error(&g, "{ users_connection { nodes { posts(order_by: [{score: asc}]) { title } } } }")
+                .await
+                .contains("score")
+        );
         // The role cannot read the key, so there is no connection and no by_pk.
         let s = g.schema("r");
         assert!(has_query(s, "posts_list") && !has_query(s, "posts_connection") && !has_query(s, "posts_by_pk"));
         // No column at all is needed.
-        check(&g, "{ posts_list(limit: 2) { __typename } }", r#"{"posts_list": [{"__typename": "posts"}, {"__typename": "posts"}]}"#).await;
+        check(
+            &g,
+            "{ posts_list(limit: 2) { __typename } }",
+            r#"{"posts_list": [{"__typename": "posts"}, {"__typename": "posts"}]}"#,
+        )
+        .await;
     })
     .await;
 }

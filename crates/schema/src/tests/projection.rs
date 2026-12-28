@@ -137,10 +137,6 @@ async fn relationship_names() {
     assert_eq!(names("msgs"), ["sender_by_sender_id", "people", "people_by_cc"]);
     assert_eq!(
         names("people"),
-        [
-            "msgs msgs_aggregate",
-            "msgs_by_receiver msgs_by_receiver_aggregate",
-            "msgs_by_cc msgs_by_cc_aggregate"
-        ]
+        ["msgs msgs_aggregate", "msgs_by_receiver msgs_by_receiver_aggregate", "msgs_by_cc msgs_by_cc_aggregate"]
     );
 }

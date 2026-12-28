@@ -71,9 +71,7 @@ pub(crate) fn order_columns(ti: &TableInfo, order_by: &[Value]) -> Result<String
         for (field, dir) in m.iter().filter(|(_, d)| !d.is_null()) {
             // Checked again, not only through the input type: the order of
             // rows reveals a hidden column's values too.
-            let readable = |c: &&Arc<Column>| {
-                ti.access.select.as_ref().is_some_and(|s| s.column_set.contains(&c.name))
-            };
+            let readable = |c: &&Arc<Column>| ti.access.select.as_ref().is_some_and(|s| s.column_set.contains(&c.name));
             let Some(col) = ti.field_to_col.get(field).filter(readable) else {
                 return Err(format!("unknown order_by column {}", quote(field)).into());
             };
@@ -556,8 +554,8 @@ pub(crate) fn rows_value(rows: Vec<Row>) -> Value {
 
 /// The arguments `first` and `after` of every connection field.
 pub(crate) fn page_input_args() -> Args {
-    let after = InputValueDef::new(TypeRef::named("String"))
-        .describe("Cursor from a previous page's page_info.end_cursor.");
+    let after =
+        InputValueDef::new(TypeRef::named("String")).describe("Cursor from a previous page's page_info.end_cursor.");
     [
         ("first".into(), int_arg("Page size (defaults to default_page_size, clamped to max_page_size).")),
         ("after".into(), after),
@@ -680,12 +678,11 @@ pub(crate) fn connection_field(rv: &Arc<RoleView>, ti: &Arc<TableInfo>) -> Field
             req.page(&ctx, &ti, rows, count)
         })
     });
-    let mut def = FieldDef::new(TypeRef::Named(ti.connection_name()).non_null(), resolver)
-        .describe(format!(
-            "Keyset cursor-paginated {}: read nodes + page_info; pass page_info.end_cursor as `after` for the next \
+    let mut def = FieldDef::new(TypeRef::Named(ti.connection_name()).non_null(), resolver).describe(format!(
+        "Keyset cursor-paginated {}: read nodes + page_info; pass page_info.end_cursor as `after` for the next \
              page.",
-            ti.table.name
-        ));
+        ti.table.name
+    ));
     def.args = page_input_args();
     def.arg("where", ti.where_arg())
 }

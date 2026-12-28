@@ -183,11 +183,6 @@ impl Hooks {
     pub(crate) async fn run_after(&self, ev: &MutationEvent<'_>) -> Result<(), FieldError> {
         run(&self.after, ev).await
     }
-    pub(crate) fn has_any(&self, table: &str, op: MutationOp) -> bool {
-        [&self.before, &self.after]
-            .iter()
-            .any(|m| ["*", table].iter().any(|t| m.contains_key(&(t.to_string(), op))))
-    }
     /// The names of every type the custom and object fields bring along, so
     /// generated type names can stay clear of them.
     pub(crate) fn custom_type_names(&self) -> BTreeSet<Arc<str>> {

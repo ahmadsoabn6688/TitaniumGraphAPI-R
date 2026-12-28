@@ -190,9 +190,10 @@ impl Shared {
     /// Every operator (built-in, then custom in config order) available for a
     /// column scalar.
     fn ops_for_scalar(&self, scalar: &str) -> Vec<Arc<str>> {
-        let custom = self.custom_order.iter().filter(|name| {
-            self.custom_ops.get(*name).is_some_and(|op| op.applies_to.iter().any(|s| s == scalar))
-        });
+        let custom = self
+            .custom_order
+            .iter()
+            .filter(|name| self.custom_ops.get(*name).is_some_and(|op| op.applies_to.iter().any(|s| s == scalar)));
         builtin_ops(scalar).into_iter().map(Arc::from).chain(custom.cloned()).collect()
     }
 
@@ -372,11 +373,6 @@ pub(crate) fn bool_exp_types(rv: &RoleView, ti: &TableInfo) -> Result<Vec<TypeDe
     }
     types.push(TypeDef::InputObject(exp));
     Ok(types)
-}
-
-/// The name of a table's `where` input type.
-pub(crate) fn bool_exp_name(ti: &TableInfo) -> Arc<str> {
-    ti.bool_exp_name()
 }
 
 /// The comparison type of one filterable column: the shared
@@ -812,9 +808,7 @@ fn string_cond(
     // '!' rather than '\' so the meaning does not depend on the
     // NO_BACKSLASH_ESCAPES sql_mode.
     let (pattern, escape) = match literal {
-        Some((before, after)) => {
-            (Value::from(format!("{before}{}{after}", like_escape(text))), " ESCAPE '!'")
-        }
+        Some((before, after)) => (Value::from(format!("{before}{}{after}", like_escape(text))), " ESCAPE '!'"),
         None => (Value::Str(text.clone()), ""),
     };
     let ci = base.starts_with("_i");
@@ -827,10 +821,7 @@ fn string_cond(
         let charset = &col.charset;
         if base == "_starts_with" {
             out.args.push(pattern.clone());
-            write!(
-                out.sql,
-                "({col_ref} LIKE ?{escape} AND {col_ref} COLLATE {charset}_bin LIKE ?{escape})"
-            )
+            write!(out.sql, "({col_ref} LIKE ?{escape} AND {col_ref} COLLATE {charset}_bin LIKE ?{escape})")
         } else {
             write!(out.sql, "{col_ref} COLLATE {charset}_bin LIKE ?{escape}")
         }
@@ -980,7 +971,10 @@ mod tests {
             err(op("_ilike", "String", "{column} = {value}")),
             r#"custom operator "_ilike" collides with a built-in operator"#
         );
-        assert_eq!(err(op("_x", "Text", "{column} = {value}")), r#"custom operator "_x": unknown argument scalar "Text""#);
+        assert_eq!(
+            err(op("_x", "Text", "{column} = {value}")),
+            r#"custom operator "_x": unknown argument scalar "Text""#
+        );
         assert!(err(op("_x", "Int", "1 = 1")).starts_with(r#"custom operator "_x": "#));
         // Without applies_to the operator is for columns of its argument type.
         let (ops, order) = compile_custom_ops(&[op("_x", "Int", "{column} = {value}")]).expect("valid");

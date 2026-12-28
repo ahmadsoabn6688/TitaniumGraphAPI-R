@@ -188,10 +188,14 @@ roles:
         assert_eq!(got, json(want));
 
         // Unchanged rows count.
-        let got = ok(&g, r#"mutation { update_t(where: {name: {_neq: "b"}}, _set: {hidden: 0}) { affected_rows } }"#).await;
+        let got =
+            ok(&g, r#"mutation { update_t(where: {name: {_neq: "b"}}, _set: {hidden: 0}) { affected_rows } }"#).await;
         assert_eq!(got, json(r#"{"update_t": {"affected_rows": 3}}"#));
-        ok(&g, r#"mutation { update_t(where: {name: {_eq: "h"}}, _set: {hidden: 1}) { affected_rows returning { id } } }"#)
-            .await;
+        ok(
+            &g,
+            r#"mutation { update_t(where: {name: {_eq: "h"}}, _set: {hidden: 1}) { affected_rows returning { id } } }"#,
+        )
+        .await;
 
         // By unique key, moving the key itself.
         let got = ok(&g, r#"mutation { update_t_by_name(name: "a", _set: {name: "z"}) { name } }"#).await;
@@ -309,7 +313,9 @@ async fn hooks_run_inside_the_transaction() {
         );
 
         // Either hook can refuse; nothing is written then.
-        let insert = |v: &str| format!(r#"mutation {{ insert_t(objects: [{{id: 2, v: "{v}"}}]) {{ affected_rows returning {{ id }} }} }}"#);
+        let insert = |v: &str| {
+            format!(r#"mutation {{ insert_t(objects: [{{id: 2, v: "{v}"}}]) {{ affected_rows returning {{ id }} }} }}"#)
+        };
         for phase in ["before", "after"] {
             let r = run(&g, &insert(&format!("stop-{phase}"))).await;
             assert_eq!(messages(&r), format!("{phase} hook says no"));
@@ -339,7 +345,10 @@ async fn hooks_run_inside_the_transaction() {
         assert_eq!(column(&db, "SELECT id FROM t").await, [1.into()]);
 
         ok(&g, "mutation { delete_t_by_pk(id: 1) { v } }").await;
-        assert_eq!(taken(), ["before delete t by r values [] affected 0 rows 1", "after delete t by r values [] affected 1 rows 0"]);
+        assert_eq!(
+            taken(),
+            ["before delete t by r values [] affected 0 rows 1", "after delete t by r values [] affected 1 rows 0"]
+        );
         assert!(g.run_in("r", ctx(), &insert("x"), "{}").await.errors.len() == 1, "the budget stays spent");
     })
     .await;

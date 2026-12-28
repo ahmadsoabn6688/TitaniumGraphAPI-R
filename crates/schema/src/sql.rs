@@ -75,12 +75,6 @@ pub(crate) fn in_condition<S: AsRef<str>>(cols: &[S], keys: &[Vec<Value>]) -> Co
     Condition::new(format!("({}) IN ({tuples})", quoted_list(cols)), args)
 }
 
-/// "`a` = ? AND `b` = ?"
-pub(crate) fn key_equals<S: AsRef<str>>(cols: &[S], key: Vec<Value>) -> Condition {
-    let parts: Vec<String> = cols.iter().map(|c| format!("{} = ?", quote_ident(c.as_ref()))).collect();
-    Condition::new(parts.join(" AND "), key)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

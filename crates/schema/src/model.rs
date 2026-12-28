@@ -150,8 +150,7 @@ pub(crate) fn build_model(cat: &Catalog, cfg: Option<&Config>) -> Result<Catalog
     let mut m = CatalogModel::default();
     if let Some(cfg) = cfg {
         m.comment_docs = cfg.schema_gen.descriptions_from_comments;
-        m.json_types =
-            cfg.json_types.iter().map(|(n, t)| (n.as_str().into(), t.clone().unwrap_or_default())).collect();
+        m.json_types = cfg.json_types.iter().map(|(n, t)| (n.as_str().into(), t.clone().unwrap_or_default())).collect();
     }
     for t in cat.table_order.iter().filter_map(|tn| cat.table(tn)) {
         m.tables.insert(t.name.clone(), Arc::new(TableModel::new(t.clone())));
@@ -411,17 +410,13 @@ impl CatalogModel {
             let target = match self.tables.get(rc.target.as_str()) {
                 Some(target) => target.clone(),
                 None => {
-                    return Err(format!(
-                        "{place}: target {} is not among the exposed tables/views",
-                        quote(&rc.target)
-                    ));
+                    return Err(format!("{place}: target {} is not among the exposed tables/views", quote(&rc.target)));
                 }
             };
             let (local, remote) = rc.mapping_columns();
             let mut pairs = Vec::with_capacity(local.len());
             for c in &local {
-                let col =
-                    t.column(c).ok_or_else(|| format!("{place}.mapping: {tn} has no column {}", quote(c)))?;
+                let col = t.column(c).ok_or_else(|| format!("{place}.mapping: {tn} has no column {}", quote(c)))?;
                 pairs.push(col);
             }
             let mut joined = Vec::with_capacity(pairs.len());
@@ -455,8 +450,7 @@ impl CatalogModel {
             if rel.object {
                 let enforced = same_column_set(&rel.target_cols, &target.table.primary_key)
                     || target.table.unique_keys.iter().any(|uk| same_column_set(&rel.target_cols, &uk.columns));
-                rel.unenforced =
-                    !enforced && target.logical_key && same_column_set(&rel.target_cols, &target.read_key);
+                rel.unenforced = !enforced && target.logical_key && same_column_set(&rel.target_cols, &target.read_key);
                 if !enforced && !rel.unenforced {
                     return Err(format!(
                         "{place}: an object relationship must map onto the target's primary key, a usable unique key \

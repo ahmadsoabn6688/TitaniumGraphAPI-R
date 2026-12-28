@@ -59,8 +59,7 @@ pub(crate) fn subscription_fields(rv: &RoleView, query: &Fields) -> (Fields, Pol
     }
     for ni in rv.natives_in_order().filter(|ni| subscribable(&ni.ti)) {
         let nm = &ni.model;
-        let polling =
-            cfg.native_queries.get(&*nm.name).and_then(Option::as_ref).and_then(|q| q.subscriptions.as_ref());
+        let polling = cfg.native_queries.get(&*nm.name).and_then(Option::as_ref).and_then(|q| q.subscriptions.as_ref());
         add(&nm.list.name, config::ROOT_LIST, polling);
         // Without a (readable) key there is no such query field.
         add(&nm.conn.name, config::ROOT_CONNECTION, polling);

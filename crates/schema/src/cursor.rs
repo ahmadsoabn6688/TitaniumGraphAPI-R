@@ -222,11 +222,7 @@ mod tests {
         }
         for (keys, shape, token) in [
             (strings(&["42"]), "2cfaubqzwwwe4", "eyJrIjpbIjQyIl0sInMiOiIyY2ZhdWJxend3d2U0In0"),
-            (
-                strings(&["7", "ab<c"]),
-                "2vi4u0zdtz03e",
-                "eyJrIjpbIjciLCJhYlx1MDAzY2MiXSwicyI6IjJ2aTR1MHpkdHowM2UifQ",
-            ),
+            (strings(&["7", "ab<c"]), "2vi4u0zdtz03e", "eyJrIjpbIjciLCJhYlx1MDAzY2MiXSwicyI6IjJ2aTR1MHpkdHowM2UifQ"),
             (
                 vec![Value::Bytes([0x9f, 0x3a, 1, 0xff].as_slice().into()), "7".into()],
                 "3twnc281u7xc0",

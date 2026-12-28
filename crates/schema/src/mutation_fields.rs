@@ -325,11 +325,8 @@ fn delete_fields(
     }
     for (uk, names) in unique_lookups(rv, ti) {
         let Some(name) = &names.delete else { continue };
-        let desc = format!(
-            "Delete one row of {tn} by its unique key {} ({}) and return it.",
-            uk.name,
-            uk.columns.join(", ")
-        );
+        let desc =
+            format!("Delete one row of {tn} by its unique key {} ({}) and return it.", uk.name, uk.columns.join(", "));
         fields.insert(name.clone(), by_key(&uk.columns, Some(uk.columns.clone()), desc));
         optional.insert((Operation::Mutation.as_str(), name.clone()));
     }

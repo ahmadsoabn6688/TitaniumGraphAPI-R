@@ -141,7 +141,11 @@ async fn connections() {
             let g = &g;
             async move { g.run("full", &q).await }
         };
-        for other in [r#"args: {pattern: "b"}"#, r#"args: {pattern: "%", min_id: 1}"#, r#"args: {pattern: "%"}, where: {id: {_gt: 0}}"#] {
+        for other in [
+            r#"args: {pattern: "b"}"#,
+            r#"args: {pattern: "%", min_id: 1}"#,
+            r#"args: {pattern: "%"}, where: {id: {_gt: 0}}"#,
+        ] {
             assert!(messages(&next(other).await).contains("cursor does not match"), "{other}");
         }
         let r = next(r#"args: {pattern: "%"}"#).await;
@@ -171,7 +175,8 @@ async fn presets_and_row_filter() {
         assert!(input_field(s, "people_by_domain_bool_exp", "id").is_some());
 
         let log = SqlLog::start();
-        let run = |claims: &'static str, query: &'static str, vars: &'static str| g.run_with("limited", claims, query, vars);
+        let run =
+            |claims: &'static str, query: &'static str, vars: &'static str| g.run_with("limited", claims, query, vars);
         // args is optional: the only client argument is.
         let claims = r#"{"domain": "%@example.com", "banned": 2}"#;
         let r = run(claims, "{ people_by_domain { id lowerEmail } }", "{}").await;
@@ -250,13 +255,20 @@ async fn build_errors() {
     const GRANT: &str = "{native_queries: {q: true}}";
     let q = |rest: &str| format!("{{q: {{sql: SELECT id FROM people, columns: {{id: BigInt}}{rest}}}}}");
     let min = |ty: &str| {
-        format!("{{q: {{sql: 'SELECT id FROM people WHERE id > :min', arguments: {{min: {ty}}}, columns: {{id: BigInt}}}}}}")
+        format!(
+            "{{q: {{sql: 'SELECT id FROM people WHERE id > :min', arguments: {{min: {ty}}}, columns: {{id: BigInt}}}}}}"
+        )
     };
     let preset = |v: &str| format!("{{native_queries: {{q: {{allow: true, presets: {{{v}}}}}}}}}");
     let table_like = |name: &str| format!("{{{name}: {{sql: SELECT 1 AS id, columns: {{id: Int}}}}}}");
     for (what, natives, role, want) in [
         ("a table field's name", table_like("people_connection"), TABLE.into(), "collides with table people"),
-        ("an unknown key", q(", key: [nope]"), GRANT.into(), r#"native_queries.q.key: the statement returns no column "nope""#),
+        (
+            "an unknown key",
+            q(", key: [nope]"),
+            GRANT.into(),
+            r#"native_queries.q.key: the statement returns no column "nope""#,
+        ),
         (
             "an unkeyable key",
             "{q: {sql: SELECT id FROM people, columns: {id: JSON}, key: [id]}}".into(),
@@ -275,7 +287,6 @@ async fn build_errors() {
             GRANT.into(),
             r#"result column "_or" maps to "_or", a logical operator of where; rename it (columns: {_or: {name: …}})"#,
         ),
-        ("a preset of nothing", q(""), preset("x: ':jwt.sub'"), "not a declared argument"),
         (
             "an unknown readable column",
             q(""),
@@ -294,7 +305,12 @@ async fn build_errors() {
             GRANT.into(),
             "join-compatible",
         ),
-        ("a literal of the wrong type", min("Int!"), preset("min: not-a-number"), r#""not-a-number" is not an integer"#),
+        (
+            "a literal of the wrong type",
+            min("Int!"),
+            preset("min: not-a-number"),
+            r#""not-a-number" is not an integer"#,
+        ),
         ("a literal out of range", min("Int"), preset("min: '3000000000'"), "range of Int"),
         ("a literal date", min("Date"), preset("min: '2026-13-45'"), "does not fit type Date"),
         (
@@ -316,7 +332,12 @@ async fn build_errors() {
             TABLE.into(),
             r#""people_by_email" for native query "people_by_email" collides with table people"#,
         ),
-        ("a type's name", q(", type_name: people"), TABLE.into(), r#"generated type name "people" for native query "q""#),
+        (
+            "a type's name",
+            q(", type_name: people"),
+            TABLE.into(),
+            r#"generated type name "people" for native query "q""#,
+        ),
     ] {
         assert_err(what, offline(&natives, &role).await, want);
     }

@@ -239,9 +239,9 @@ fn resolve_filter_rels(tables: &Tables, ti: &TableInfo, rels: &mut [RelInfo]) ->
         }
         // The target's own filter; a self-reference finds the final state in
         // the map too.
-        r.filterable = tables.get(&r.target).is_some_and(|t| {
-            t.select_filter_ok || t.access.select.as_ref().is_some_and(|s| s.filter.is_none())
-        });
+        r.filterable = tables
+            .get(&r.target)
+            .is_some_and(|t| t.select_filter_ok || t.access.select.as_ref().is_some_and(|s| s.filter.is_none()));
     }
     Ok(())
 }
