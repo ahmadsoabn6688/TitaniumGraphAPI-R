@@ -6,7 +6,7 @@ use gqlgate_db::Db;
 use gqlgate_graphql::Value;
 
 use crate::Error;
-use crate::model::{Catalog, Column, ForeignKey, Table, UniqueKey};
+use crate::model::{Catalog, Column, ForeignKey, Index, Table, UniqueKey};
 
 /// MySQL's "unknown column".
 const ER_BAD_FIELD: u16 = 1054;
@@ -55,7 +55,7 @@ pub async fn load_with(db: &Db, schema: &str, opt: &Options) -> Result<Catalog, 
         tables.insert(name.clone(), Table { comment, ..Table::new(name, is_view, columns) });
     }
     load_foreign_keys(db, schema, &mut tables).await?;
-    load_unique_keys(db, schema, &mut tables).await?;
+    load_indexes(db, schema, &mut tables).await?;
     Ok(Catalog { table_order, ..Catalog::new(schema, tables.into_values().collect()) })
 }
 
@@ -233,7 +233,7 @@ async fn load_foreign_keys(db: &Db, schema: &str, tables: &mut BTreeMap<Arc<str>
     Ok(())
 }
 
-/// One part of a unique index, from `information_schema.statistics`.
+/// One part of a secondary index, from `information_schema.statistics`.
 struct StatRow {
     table: Arc<str>,
     index: Arc<str>,
@@ -241,30 +241,61 @@ struct StatRow {
     column: Option<String>,
     /// Only the first characters of the column are indexed.
     prefix: bool,
+    unique: bool,
+    /// An invisible index is ignored by the optimizer and cannot be named.
+    visible: bool,
 }
 
-async fn load_unique_keys(db: &Db, schema: &str, tables: &mut BTreeMap<Arc<str>, Table>) -> Result<(), Error> {
+async fn load_indexes(db: &Db, schema: &str, tables: &mut BTreeMap<Arc<str>, Table>) -> Result<(), Error> {
     let rows = db
         .query(
-            "SELECT table_name, index_name, column_name, sub_part
+            "SELECT table_name, index_name, column_name, sub_part, IF(non_unique = 0, 'YES', 'NO'), is_visible
              FROM information_schema.statistics
-             WHERE table_schema = ? AND non_unique = 0 AND index_name <> 'PRIMARY'
+             WHERE table_schema = ? AND index_name <> 'PRIMARY'
              ORDER BY table_name, index_name, seq_in_index",
             &[schema.into()],
         )
         .await
-        .map_err(Error::query("introspect unique keys"))?;
+        .map_err(Error::query("introspect indexes"))?;
     let stat = |r: &Vec<Value>| {
         Ok(StatRow {
             table: text(r, 0)?.into(),
             index: text(r, 1)?.into(),
             column: if r.get(2).is_none_or(Value::is_null) { None } else { Some(text(r, 2)?) },
             prefix: r.get(3).is_some_and(|v| !v.is_null()),
+            unique: text(r, 4)? == "YES",
+            visible: !text(r, 5)?.eq_ignore_ascii_case("NO"),
         })
     };
     let stats = rows.rows.iter().map(stat).collect::<Result<Vec<_>, Error>>()?;
-    apply_unique_keys(tables, stats);
+    apply_indexes(tables, &stats);
+    apply_unique_keys(tables, stats.into_iter().filter(|r| r.unique).collect());
     Ok(())
+}
+
+/// Sets `indexes`: every visible index with the plain columns it starts with
+/// (up to its first prefix or expression part, or a column the table does not
+/// expose). An index without such a column is left out.
+fn apply_indexes(tables: &mut BTreeMap<Arc<str>, Table>, stats: &[StatRow]) {
+    /// The leading columns so far, and whether a part ended them.
+    type Leading = (Vec<Arc<str>>, bool);
+    let mut found: BTreeMap<(&Arc<str>, &Arc<str>), Leading> = BTreeMap::new();
+    for r in stats.iter().filter(|r| r.visible) {
+        let Some(t) = tables.get(&r.table) else { continue };
+        let (columns, ended) = found.entry((&r.table, &r.index)).or_default();
+        if *ended {
+            continue;
+        }
+        match r.column.as_deref().filter(|_| !r.prefix).and_then(|c| t.column(c)) {
+            Some(c) => columns.push(c.name.clone()),
+            None => *ended = true,
+        }
+    }
+    for ((table, name), (columns, _)) in found {
+        if let (Some(t), false) = (tables.get_mut(table), columns.is_empty()) {
+            t.indexes.push(Arc::new(Index { name: name.clone(), columns }));
+        }
+    }
 }
 
 /// Sets `unique_keys` from the parts of all unique indexes (each index's in
@@ -338,6 +369,8 @@ mod tests {
             index: index.into(),
             column: (!column.is_empty()).then(|| column.to_owned()),
             prefix,
+            unique: true,
+            visible: true,
         };
         let mut tables = unique_tables();
         apply_unique_keys(
@@ -363,6 +396,46 @@ mod tests {
             tables["users"].unique_keys.iter().map(|k| (&*k.name, k.columns.iter().map(|c| &**c).collect())).collect();
         assert_eq!(got, [("uq_email", vec!["email"]), ("uq_slug_tenant", vec!["slug", "tenant"])]);
         assert!(tables["tags"].unique_keys.is_empty());
+    }
+
+    #[test]
+    fn test_apply_indexes_and_index_choice() {
+        let stat = |index: &str, column: &str, prefix, visible| StatRow {
+            table: "users".into(),
+            index: index.into(),
+            column: (!column.is_empty()).then(|| column.to_owned()),
+            prefix,
+            unique: false,
+            visible,
+        };
+        let mut tables = unique_tables();
+        apply_indexes(
+            &mut tables,
+            &[
+                stat("ix_code", "code", true, true),       // prefix first: unusable
+                stat("ix_hidden", "tenant", false, false), // invisible
+                stat("ix_slug_expr", "slug", false, true), // ends at the expression
+                stat("ix_slug_expr", "", false, true),
+                stat("ix_slug_expr", "nick", false, true),
+                stat("ix_tenant", "tenant", false, true),
+                stat("ix_tenant_slug", "tenant", false, true),
+                stat("ix_tenant_slug", "slug", false, true),
+            ],
+        );
+        let t = &tables["users"];
+        let got: Vec<(&str, Vec<&str>)> =
+            t.indexes.iter().map(|i| (&*i.name, i.columns.iter().map(|c| &**c).collect())).collect();
+        assert_eq!(
+            got,
+            [("ix_slug_expr", vec!["slug"]), ("ix_tenant", vec!["tenant"]), ("ix_tenant_slug", vec!["tenant", "slug"])]
+        );
+        let chosen = |cols: &[&str]| t.index_led_by(cols).map(|i| &*i.name);
+        assert_eq!(chosen(&["tenant"]), Some("ix_tenant"), "the shortest");
+        assert_eq!(chosen(&["slug", "tenant"]), Some("ix_tenant_slug"), "in any order");
+        assert_eq!(chosen(&["slug"]), Some("ix_slug_expr"));
+        assert_eq!(chosen(&["id"]), None, "the primary key leads");
+        assert_eq!(chosen(&["code"]), None);
+        assert_eq!(chosen(&["nick"]), None, "not a leading column");
     }
 
     #[test]

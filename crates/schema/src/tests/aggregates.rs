@@ -262,8 +262,9 @@ async fn nested_aggregates_are_batched() {
         let sql = grouped[0].sql.replace(&*g.view("r").shared.catalog.schema_name, "appdb");
         assert_eq!(
             sql,
-            "SELECT `author_id`, COUNT(*), SUM(`score`), COUNT(DISTINCT `title`) FROM `appdb`.`posts` WHERE \
-             (`author_id` IN (?, ?, ?)) AND (`title` <> ?) AND (hidden <> ?) GROUP BY `author_id`"
+            "SELECT `author_id`, COUNT(*), SUM(`score`), COUNT(DISTINCT `title`) FROM `appdb`.`posts` \
+             USE INDEX (`author_id`) WHERE (`author_id` IN (?, ?, ?)) AND (`title` <> ?) AND (hidden <> ?) \
+             GROUP BY `author_id`"
         );
 
         // Two selections of one field with different aggregates or filters

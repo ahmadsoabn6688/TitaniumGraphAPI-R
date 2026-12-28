@@ -33,6 +33,19 @@ pub struct Table {
     /// NULL and indexed in full (no prefix or expression parts), and not the
     /// primary key's column set again. Ordered by index name.
     pub unique_keys: Vec<Arc<UniqueKey>>,
+    /// The table's visible indexes other than the primary key, each with the
+    /// plain columns it starts with. Batched lookups by a foreign key name
+    /// one of them, see [`Table::index_led_by`]. Ordered by index name.
+    pub indexes: Vec<Arc<Index>>,
+}
+
+/// One secondary index: its leading columns that hold whole column values,
+/// up to its first prefix or expression part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Index {
+    pub name: Arc<str>,
+    /// In index order; never empty.
+    pub columns: Vec<Arc<str>>,
 }
 
 /// One UNIQUE index whose columns identify at most one row.
@@ -124,6 +137,23 @@ impl Table {
 
     pub fn has_column(&self, name: &str) -> bool {
         self.column_map.contains_key(name)
+    }
+
+    /// The secondary index to read rows by these columns (in any order)
+    /// with: one that starts with exactly them, the shortest first. None when
+    /// the primary key starts with them, or no index does.
+    ///
+    /// TiDB's cost model reads a narrow projection of a fraction of a table
+    /// cheaper by a full scan than by an index, and is wrong by an order of
+    /// magnitude for batched foreign-key lookups; naming the index avoids it.
+    pub fn index_led_by<S: AsRef<str>>(&self, cols: &[S]) -> Option<&Arc<Index>> {
+        let leads = |key: &[Arc<str>]| {
+            key.len() >= cols.len() && cols.iter().all(|c| key[..cols.len()].iter().any(|k| **k == *c.as_ref()))
+        };
+        if cols.is_empty() || leads(&self.primary_key) {
+            return None;
+        }
+        self.indexes.iter().filter(|i| leads(&i.columns)).min_by_key(|i| i.columns.len())
     }
 }
 

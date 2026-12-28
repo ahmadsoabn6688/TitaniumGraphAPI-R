@@ -9,7 +9,7 @@ mod model;
 mod native;
 
 pub use load::{Options, load_with, table_columns};
-pub use model::{Catalog, Column, ForeignKey, Table, UniqueKey};
+pub use model::{Catalog, Column, ForeignKey, Index, Table, UniqueKey};
 pub use native::{NATIVE_ALIAS, column_from_driver_type, query_columns};
 
 use gqlgate_db::DbError;

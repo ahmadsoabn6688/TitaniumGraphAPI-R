@@ -155,6 +155,14 @@ impl RoleView {
     pub fn qualified(&self, t: &Table) -> String {
         format!("{}.{}", quote_ident(&self.shared.catalog.schema_name), quote_ident(&t.name))
     }
+    /// [`RoleView::qualified`] for a batched lookup by `cols`: names the
+    /// index that starts with them, if one does (see [`Table::index_led_by`]).
+    pub fn qualified_for_lookup<S: AsRef<str>>(&self, t: &Table, cols: &[S]) -> String {
+        match t.index_led_by(cols) {
+            Some(index) => format!("{} USE INDEX ({})", self.qualified(t), quote_ident(&index.name)),
+            None => self.qualified(t),
+        }
+    }
     pub fn default_page_size(&self) -> i64 {
         self.shared.cfg.schema_gen.default_page_size
     }

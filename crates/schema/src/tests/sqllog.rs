@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tracing::field::{Field, Visit};
+use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::DefaultGuard;
+use tracing::subscriber::Interest;
 use tracing::{Event, Metadata, Subscriber};
 
 /// One logged statement: its text and its rendered arguments.
@@ -50,6 +52,16 @@ impl Visit for Statement {
 }
 
 impl Subscriber for Capture {
+    // Tests run in parallel, each with its own thread-local capture; tracing
+    // caches per call site and level across threads. Ask every time, and for
+    // every level, so that no other test's capture coming or going hides a
+    // statement from this one.
+    fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::TRACE)
+    }
     fn enabled(&self, m: &Metadata<'_>) -> bool {
         m.target().starts_with("gqlgate_schema")
     }

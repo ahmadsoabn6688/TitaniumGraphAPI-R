@@ -333,7 +333,7 @@ impl RoleView {
             push_item(&mut outer, &alias);
         }
 
-        let table = self.qualified(&ti.table);
+        let table = self.qualified_for_lookup(&ti.table, join_cols);
         let mut extra = weights.len() + missing.len();
         let mut args = cond.args;
         let sql = match per_key_limit {

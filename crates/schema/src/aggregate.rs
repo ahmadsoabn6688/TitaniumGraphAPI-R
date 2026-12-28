@@ -441,7 +441,7 @@ impl RoleView {
         let weights = index.weight_exprs();
         let group = quoted_list(join_cols);
         let head = [vec![group.clone()], weights.clone(), exprs].concat().join(", ");
-        let table = self.qualified(&ti.table);
+        let table = self.qualified_for_lookup(&ti.table, join_cols);
         let sql = format!("SELECT {head} FROM {table} WHERE {} GROUP BY {group}", cond.sql);
         self.log_sql(&sql, &cond.args);
         let rows = self.db()?.query(&sql, &cond.args).await.map_err(|e| self.db_err(e))?;
