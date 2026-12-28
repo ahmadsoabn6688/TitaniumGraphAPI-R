@@ -111,6 +111,60 @@ async fn custom_field_types() {
 }
 
 /// A custom field is shared by every role and every reload.
+/// Two fields may bring the same type along, but two different types of one
+/// name fail the build (graphql-go's message), never silently keeping one.
+#[tokio::test]
+async fn custom_types_of_one_name_must_agree() {
+    let profile = |field: &str, ty: &str| {
+        let mut o = ObjectDef { name: "Profile".into(), ..Default::default() };
+        o.fields.insert(field.into(), FieldDef::key(TypeRef::named(ty), field));
+        TypeDef::Object(o)
+    };
+    let bringing = |name: &str, ty: TypeDef| CustomField {
+        field: FieldDef::new(TypeRef::named("Profile"), Resolver::new(|_| Resolved::ok(Value::Null))),
+        types: vec![ty],
+        ..custom(name, &[])
+    };
+    let same = with_fields(vec![bringing("a", profile("city", "String")), bringing("b", profile("city", "String"))]);
+    let g = same.await.unwrap_or_else(|e| panic!("one type shared by two fields: {e}"));
+    assert!(has_query(g.schema("viewer"), "a") && has_query(g.schema("viewer"), "b"));
+    for (what, other) in [("another field", profile("street", "String")), ("another type", profile("city", "Int"))] {
+        match with_fields(vec![bringing("a", profile("city", "String")), bringing("b", other)]).await {
+            Ok(_) => panic!("{what}: two types named Profile must fail the build"),
+            Err(e) => assert_eq!(
+                e,
+                r#"building schema for role "viewer": Schema must contain unique named types but contains multiple types named "Profile"."#,
+                "{what}"
+            ),
+        }
+    }
+}
+
+/// The TiDB-specific read fields of a table with a vector column: reads are
+/// cursor-only, so there is no offset list or standalone count, and the
+/// connection pages in key order (no order_by).
+#[tokio::test]
+async fn tidb_feature_fields() {
+    let columns = vec![pk("id", "bigint"), col("views", "int"), col("embedding", "vector(3)")];
+    let g = Gate::offline(
+        catalog(vec![Table::new("docs", false, columns)]),
+        "roles: {viewer: {tables: {docs: {select: true}}}}\n",
+    )
+    .await
+    .expect("build");
+    let s = g.schema("viewer");
+    for f in ["docs_connection", "docs_aggregate", "docs_by_pk", "docs_nearest_by_embedding"] {
+        assert!(has_query(s, f), "expected query field {f}");
+    }
+    for f in ["docs", "docs_count"] {
+        assert!(!has_query(s, f), "field {f} must not be generated");
+    }
+    let conn = field(s, "Query", "docs_connection").expect("docs_connection");
+    let mut args: Vec<&str> = conn.args.keys().map(|a| &**a).collect();
+    args.sort_unstable();
+    assert_eq!(args, ["after", "first", "where"], "the connection must not expose order_by");
+}
+
 #[tokio::test]
 async fn custom_field_shared_by_builds() {
     let calls = Arc::new(AtomicUsize::new(0));

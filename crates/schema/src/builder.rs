@@ -5,7 +5,7 @@
 //! startup check against the database. Phase 2 creates the GraphQL types and
 //! root fields, whose resolvers capture that view.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -677,21 +677,27 @@ fn add_custom_types(rv: &RoleView, def: &mut SchemaDef) -> Result<(), String> {
     let hooks = &rv.shared.hooks;
     let custom = hooks.fields.iter().filter(|f| allows(&f.allowed_roles, &rv.role)).flat_map(|f| &f.types);
     let object = rv.object_fields.values().flatten().flat_map(|f| &f.types);
-    let mut seen = HashSet::new();
+    let duplicate =
+        |name: &str| format!("Schema must contain unique named types but contains multiple types named \"{name}\".");
+    let mut seen: HashMap<&Arc<str>, String> = HashMap::new();
     let mut added: Vec<TypeDef> = Vec::new();
     let mut in_use: Option<HashSet<Arc<str>>> = None;
     for t in custom.chain(object) {
         let name = t.name();
-        // Several fields may bring the same type along.
-        if !seen.insert(name) {
-            continue;
+        // Several fields may bring the same type along, but not two different
+        // types under one name.
+        let shape = type_shape(t);
+        match seen.get(name) {
+            Some(known) if *known == shape => continue,
+            Some(_) => return Err(duplicate(name)),
+            None => {
+                seen.insert(name, shape);
+            }
         }
         match (def.types.get(name), t) {
             (Some(TypeDef::Scalar(a)), TypeDef::Scalar(b)) if Arc::ptr_eq(a, b) => {}
             (Some(_), _) if in_use.get_or_insert_with(|| reachable(def)).contains(name) => {
-                return Err(format!(
-                    "Schema must contain unique named types but contains multiple types named \"{name}\"."
-                ));
+                return Err(duplicate(name));
             }
             _ => {}
         }
@@ -701,6 +707,33 @@ fn add_custom_types(rv: &RoleView, def: &mut SchemaDef) -> Result<(), String> {
         def.add(t);
     }
     Ok(())
+}
+
+/// What a client can see of a type, as text. Hook fields may share one type
+/// (each brings its own copy along), so two definitions of one name are the
+/// same type exactly when their shapes are equal; different ones fail the
+/// build, as graphql-go does, instead of the second being silently dropped.
+/// A scalar carries code (serialize/parse), so only the same definition is
+/// the same scalar.
+fn type_shape(t: &TypeDef) -> String {
+    let fields = |fields: &Fields| -> String {
+        let field = |(name, f): (&Arc<str>, &FieldDef)| {
+            let args: Vec<String> = f.args.iter().map(|(a, v)| format!("{a}:{}", v.ty)).collect();
+            format!("{name}({}):{}", args.join(","), f.ty)
+        };
+        fields.iter().map(field).collect::<Vec<_>>().join(" ")
+    };
+    match t {
+        TypeDef::Scalar(s) => format!("scalar {:p}", Arc::as_ptr(s)),
+        TypeDef::Object(o) => format!("object implements {} {{{}}}", o.interfaces.join(","), fields(&o.fields)),
+        TypeDef::Interface(i) => format!("interface {{{}}}", fields(&i.fields)),
+        TypeDef::Union(u) => format!("union {}", u.types.join("|")),
+        TypeDef::Enum(e) => format!("enum {}", e.values.keys().map(|v| &**v).collect::<Vec<_>>().join(" ")),
+        TypeDef::InputObject(i) => {
+            let fields: Vec<String> = i.fields.iter().map(|(n, v)| format!("{n}:{}", v.ty)).collect();
+            format!("input {{{}}}", fields.join(" "))
+        }
+    }
 }
 
 /// The names of the types the roots of an unfinished schema reach.
@@ -727,4 +760,91 @@ fn reachable(def: &SchemaDef) -> HashSet<Arc<str>> {
         seen.insert(name);
     }
     seen
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+    use gqlgate_catalog::Column;
+    use gqlgate_rbac::Preset;
+
+    use super::*;
+    use crate::hooks::{ObjectField, ObjectFieldResolver};
+    use crate::testutil::{Gate, catalog, col, pk};
+
+    /// A legacy insert.filter is only enforced where each inserted row's key
+    /// is always known afterwards; otherwise enforcing it would refuse
+    /// inserts that worked while it was ignored (e.g. a DEFAULT (UUID()) key
+    /// the role cannot even write).
+    #[test]
+    fn legacy_insert_key_known_cases() {
+        const NOT_WRITABLE: &str =
+            r#"primary key column "id" is not writable by the role, so an inserted row's key may be unknown"#;
+        const DEFAULTED: &str =
+            r#"primary key column "id" is filled by a column default, so an inserted row's key may be unknown"#;
+        type Case = (&'static str, fn(&mut Column), bool, bool, Option<&'static str>);
+        let cases: [Case; 8] = [
+            ("auto_increment, not writable", |c| c.auto_increment = true, false, false, None),
+            ("auto_random", |c| c.auto_random = true, true, false, None),
+            ("writable, no default", |_| {}, true, false, None),
+            ("preset over a default", |c| c.has_default = true, false, true, None),
+            ("UUID default, not writable", |c| c.has_default = true, false, false, Some(NOT_WRITABLE)),
+            ("UUID default, writable", |c| c.has_default = true, true, false, Some(DEFAULTED)),
+            ("not writable, no default", |_| {}, false, false, Some(NOT_WRITABLE)),
+            ("generated", |c| c.generated = true, false, false, Some(r#"primary key column "id" is generated"#)),
+        ];
+        for (name, adjust, writable, preset, want) in cases {
+            let mut id = pk("id", "varchar(36)");
+            adjust(&mut id);
+            let t = Table::new("notes", false, vec![id, col("body", "text")]);
+            let (id, body) = (t.columns[0].clone(), t.columns[1].clone());
+            let mut oa = OpAccess { columns: vec![body], column_set: ["body".into()].into(), ..Default::default() };
+            if writable {
+                oa.columns.insert(0, id.clone());
+                oa.column_set.insert("id".into());
+            }
+            if preset {
+                oa.presets = vec![Preset { column: id, claim_path: String::new(), literal: "x".into() }];
+            }
+            assert_eq!(legacy_insert_key_known(&t, &oa).err().as_deref(), want, "{name}");
+        }
+    }
+
+    /// The backstop behind resolve_object_fields: an object field that still
+    /// has a generated field's name fails the build instead of replacing it.
+    #[tokio::test]
+    async fn object_fields_never_replace_generated_fields() {
+        let people = Table::new("people", false, vec![pk("id", "bigint"), col("email", "varchar(50)")]);
+        let g = Gate::offline(catalog(vec![people]), "roles: {r: {tables: {people: {select: true}}}}\n").await;
+        let g = g.unwrap_or_else(|e| panic!("build: {e}"));
+        let v = g.view("r");
+        let taken = ObjectField {
+            table: "people".into(),
+            name: "email".into(),
+            allowed_roles: vec![],
+            requires: vec![],
+            ty: TypeRef::named("Int"),
+            args: Default::default(),
+            description: String::new(),
+            deprecation_reason: String::new(),
+            types: vec![],
+            resolver: ObjectFieldResolver::Row(Arc::new(|_| std::future::ready(Ok(Value::Null)).boxed())),
+        };
+        let rv = Arc::new(RoleView {
+            shared: v.shared.clone(),
+            role: v.role.clone(),
+            tables: v.tables.clone(),
+            natives: v.natives.clone(),
+            object_fields: BTreeMap::from([("people".into(), vec![Arc::new(taken)])]),
+            projections: Default::default(),
+        });
+        let err = object_type(&rv, g.table("r", "people")).err();
+        assert_eq!(
+            err.as_deref(),
+            Some(r#"object field people.email collides with a generated field of the same name for role "r""#)
+        );
+        // Without it the generated field is there.
+        let own = object_type(v, g.table("r", "people")).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(own.fields.get("email").map(|f| f.ty.to_string()).as_deref(), Some("String!"));
+    }
 }

@@ -14,6 +14,10 @@ use gqlgate_graphql::{
     ExecContext, ExecParams, FieldDef, InputValueDef, Map, Response, Schema, TypeDef, Value, execute, parse, validate,
 };
 use gqlgate_rbac::Identity;
+use parking_lot::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::builder::{BuiltRole, Options, build_roles};
 use crate::hooks::Hooks;
@@ -21,7 +25,7 @@ use crate::limits::ResponseTracker;
 use crate::runtime::{RoleView, TableInfo};
 
 /// Everything a config needs besides what a test is about.
-const HEADER: &str = "
+pub(crate) const HEADER: &str = "
 database: {schema: appdb}
 jwt: {algorithm: HS256, secret: 0123456789abcdef0123456789abcdef}
 ";
@@ -241,15 +245,26 @@ where
 
 /// Introspects the database and builds the roles of `yaml` on it.
 pub(crate) async fn gate_on(db: &Db, schema: &str, yaml: &str, hooks: Hooks) -> Result<Gate, String> {
-    let mut cfg = config(yaml);
+    build_on(db, db.clone(), schema, config(yaml), hooks).await
+}
+
+/// Introspects the database through `introspect` and builds the roles of
+/// `cfg` with `db` as the pool of the build.
+pub(crate) async fn build_on(
+    introspect: &Db,
+    db: Db,
+    schema: &str,
+    mut cfg: Config,
+    hooks: Hooks,
+) -> Result<Gate, String> {
     cfg.database.schema = schema.into();
     let options = gqlgate_catalog::Options {
         include: cfg.schema_gen.tables.include.clone(),
         exclude: cfg.schema_gen.tables.exclude.clone(),
         views: cfg.named_tables(),
     };
-    let catalog = gqlgate_catalog::load_with(db, schema, &options).await.map_err(|e| e.to_string())?;
-    Gate::build(Some(db.clone()), catalog, cfg, hooks).await
+    let catalog = gqlgate_catalog::load_with(introspect, schema, &options).await.map_err(|e| e.to_string())?;
+    Gate::build(Some(db), catalog, cfg, hooks).await
 }
 
 /// `with_db` plus `gate_on`, for the common case of one configuration that
@@ -264,4 +279,138 @@ where
         test(gate).await;
     })
     .await;
+}
+
+// --- fault injection ----------------------------------------------------------
+
+/// What a [`FaultProxy`] does with a statement whose text contains a pattern.
+#[derive(Clone, Debug)]
+pub(crate) enum Fault {
+    /// Answers with this server error instead of passing the statement on.
+    Error(u16, &'static str),
+    /// Sends this statement to the server instead.
+    Rewrite(&'static str),
+    /// Never answers, so the client runs into its timeout.
+    Stall,
+    /// Drops the connection, as a network failure would.
+    Hangup,
+}
+
+const COM_QUERY: u8 = 0x03;
+const COM_STMT_PREPARE: u8 = 0x16;
+
+#[derive(Default)]
+struct ProxyState {
+    statements: Mutex<Vec<String>>,
+    faults: Mutex<Vec<(String, Fault)>>,
+}
+
+/// A TCP proxy in front of the test database that records the statements a
+/// pool sends and makes chosen ones fail the way the database or the network
+/// would. The startup checks must tell those failures apart, and a live
+/// TiDB produces most of them only by chance.
+pub(crate) struct FaultProxy {
+    state: Arc<ProxyState>,
+}
+
+impl FaultProxy {
+    /// A pool on database `schema` through a new proxy. Needs
+    /// `GQLGATE_E2E_DSN` (so call it inside `with_db`).
+    pub async fn open(schema: &str) -> (Db, FaultProxy) {
+        let dsn = std::env::var("GQLGATE_E2E_DSN").expect("GQLGATE_E2E_DSN");
+        let mut options = DbOptions::from_dsn(&dsn).expect("GQLGATE_E2E_DSN");
+        let target = (options.host.clone(), options.port);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind the proxy");
+        options.host = "127.0.0.1".into();
+        options.port = listener.local_addr().expect("the proxy's address").port();
+        options.schema = schema.into();
+        let state = Arc::new(ProxyState::default());
+        let shared = state.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(server) = TcpStream::connect(target.clone()).await else { return };
+                // An error only means that one side hung up.
+                tokio::spawn(relay(client, server, shared.clone()));
+            }
+        });
+        (Db::open_with(options), FaultProxy { state })
+    }
+
+    /// Applies `fault` to every statement containing `pattern`.
+    pub fn on(&self, pattern: &str, fault: Fault) {
+        self.state.faults.lock().push((pattern.into(), fault));
+    }
+
+    /// The statements sent so far, as the client sent them.
+    pub fn statements(&self) -> Vec<String> {
+        self.state.statements.lock().clone()
+    }
+}
+
+async fn read_packet(r: &mut OwnedReadHalf) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut head = [0; 4];
+    r.read_exact(&mut head).await?;
+    let mut body = vec![0; u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize];
+    r.read_exact(&mut body).await?;
+    Ok((head[3], body))
+}
+
+async fn write_packet(w: &mut OwnedWriteHalf, seq: u8, body: &[u8]) -> std::io::Result<()> {
+    let len = u32::try_from(body.len()).expect("a packet below 16 MiB").to_le_bytes();
+    let mut data = vec![len[0], len[1], len[2], seq];
+    data.extend_from_slice(body);
+    w.write_all(&data).await
+}
+
+/// Passes the server's bytes on as they come, and the client's packet by
+/// packet so the commands (sequence number 0) can be seen and replaced. An
+/// injected answer is only sent while the server has nothing in flight.
+async fn relay(client: TcpStream, server: TcpStream, state: Arc<ProxyState>) -> std::io::Result<()> {
+    let (mut from_client, to_client) = client.into_split();
+    let (mut from_server, mut to_server) = server.into_split();
+    let to_client = Arc::new(tokio::sync::Mutex::new(to_client));
+    let back = to_client.clone();
+    let downstream = async move {
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let n = from_server.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            back.lock().await.write_all(&buf[..n]).await?;
+        }
+    };
+    let upstream = async move {
+        loop {
+            let (seq, mut body) = read_packet(&mut from_client).await?;
+            if seq == 0 && matches!(body.first(), Some(&(COM_QUERY | COM_STMT_PREPARE))) {
+                let text = String::from_utf8_lossy(&body[1..]).into_owned();
+                let fault = state.faults.lock().iter().find(|(p, _)| text.contains(p.as_str())).map(|(_, f)| f.clone());
+                state.statements.lock().push(text);
+                match fault {
+                    Some(Fault::Error(code, message)) => {
+                        let mut err = vec![0xff];
+                        err.extend(code.to_le_bytes());
+                        err.extend(b"#HY000");
+                        err.extend(message.as_bytes());
+                        write_packet(&mut *to_client.lock().await, 1, &err).await?;
+                        continue;
+                    }
+                    Some(Fault::Rewrite(sql)) => {
+                        body.truncate(1);
+                        body.extend(sql.as_bytes());
+                    }
+                    Some(Fault::Stall) => continue,
+                    Some(Fault::Hangup) => return Ok(()),
+                    None => {}
+                }
+            }
+            write_packet(&mut to_server, seq, &body).await?;
+        }
+    };
+    // When one side is gone both connections are closed.
+    tokio::select! {
+        r = downstream => r,
+        r = upstream => r,
+    }
 }

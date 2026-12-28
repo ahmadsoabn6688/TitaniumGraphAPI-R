@@ -1,12 +1,14 @@
 //! Native queries: the statements they run, argument presets, build errors.
 
 use gqlgate_catalog::{Catalog, Table, UniqueKey};
+use gqlgate_config::Config;
 
 use super::assert_err;
 use super::sqllog::SqlLog;
+use crate::hooks::Hooks;
 use crate::testutil::{
-    Gate, catalog, col, field, field_names, gate_on, has_query, input_field, json, messages, nullable, pk, with_db,
-    with_gate,
+    Gate, HEADER, catalog, col, config, field, field_names, gate_on, has_query, input_field, json, messages, nullable,
+    pk, with_db, with_gate,
 };
 
 const DDL: [&str; 2] = [
@@ -236,6 +238,13 @@ async fn checked_against_the_database() {
             build(r#"{sql: "SELECT id AS `a b`, id AS `a.b` FROM people"}"#, "true").await,
             r#"native_queries.q.columns: result columns "a b" and "a.b" both map to GraphQL name "a_b"; alias or rename one"#,
         );
+        // Without a database the declared columns are the result; with one,
+        // a declaration must name a column the statement returns.
+        assert_err(
+            "a column the statement does not return",
+            build("{sql: SELECT id FROM people, columns: {id: BigInt, nope: Int}}", "true").await,
+            r#"native_queries.q.columns: the statement returns no column "nope""#,
+        );
         // Types come from the database where none is declared.
         let g = build("{sql: 'SELECT id AS n, email FROM people', columns: {email: String!}}", "true").await;
         let g = g.unwrap_or_else(|e| panic!("{e}"));
@@ -247,6 +256,29 @@ async fn checked_against_the_database() {
 
 async fn offline(natives: &str, role: &str) -> Result<Gate, String> {
     Gate::offline(people(), &format!("native_queries: {natives}\nroles: {{full: {role}}}")).await
+}
+
+/// A role may only grant declared native queries. The config rejects such a
+/// grant when it is loaded; the build rejects it too, for a config made in
+/// code.
+#[tokio::test]
+async fn undeclared_grant() {
+    const NATIVES: &str = "native_queries: {q: {sql: SELECT id FROM people, columns: {id: BigInt}}}\n";
+    let err = Config::parse(format!("{HEADER}{NATIVES}roles: {{full: {{native_queries: {{other: true}}}}}}\n"));
+    assert_err(
+        "the config",
+        err.map_err(|e| e.to_string()),
+        r#"role "full", native query "other": no such entry under native_queries"#,
+    );
+
+    let mut cfg = config(&format!("{NATIVES}roles: {{full: {{native_queries: {{q: true}}}}}}\n"));
+    let role = cfg.roles.get_mut("full").and_then(Option::as_mut).expect("role full");
+    role.native_queries.insert("other".into(), None);
+    assert_err(
+        "the build",
+        Gate::build(None, people(), cfg, Hooks::default()).await,
+        r#"building schema for role "full": role "full" grants native query "other", which is not declared under native_queries"#,
+    );
 }
 
 #[tokio::test]

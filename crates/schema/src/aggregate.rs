@@ -699,4 +699,29 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn numeric_columns() {
+        let numeric = [
+            "tinyint",
+            "smallint",
+            "mediumint",
+            "int",
+            "integer",
+            "bigint",
+            "decimal",
+            "numeric",
+            "float",
+            "double",
+            "real",
+            "year",
+            "bit",
+        ];
+        for dt in numeric {
+            assert!(is_numeric(&col("c", dt)), "{dt} should be numeric");
+        }
+        for dt in ["varchar", "char", "text", "datetime", "date", "json", "vector", "enum", "blob", "varbinary"] {
+            assert!(!is_numeric(&col("c", dt)), "{dt} should not be numeric");
+        }
+    }
 }

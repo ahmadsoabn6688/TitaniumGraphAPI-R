@@ -130,3 +130,76 @@ pub(crate) fn check_unverifiable(op: &str, table: &str) -> FieldError {
         ),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gqlgate_catalog::Table;
+
+    use super::*;
+    use crate::testutil::{Gate, catalog, pk};
+
+    fn server(code: u16, message: &str) -> DbError {
+        DbError::Server { code, state: "HY000".into(), message: message.into() }
+    }
+
+    // The request timeout is not a database error here: the server cuts the
+    // execution off and codes it `timeout` (crates/server/src/respond.rs).
+    #[test]
+    fn database_errors_are_classified() {
+        for (number, want) in [
+            (1062, CODE_CONSTRAINT_VIOLATION),
+            (1586, CODE_CONSTRAINT_VIOLATION),
+            (1451, CODE_FOREIGN_KEY_VIOLATION),
+            (1452, CODE_FOREIGN_KEY_VIOLATION),
+            (1048, CODE_NOT_NULL_VIOLATION),
+            (1364, CODE_NOT_NULL_VIOLATION),
+            (1406, CODE_DATA_TOO_LONG),
+            (1264, CODE_DATA_EXCEPTION),
+            (1265, CODE_DATA_EXCEPTION),
+            (1292, CODE_DATA_EXCEPTION),
+            (1366, CODE_DATA_EXCEPTION),
+            (1690, CODE_DATA_EXCEPTION),
+            (3819, CODE_CHECK_VIOLATION),
+            (1205, CODE_CONFLICT),
+            (1213, CODE_CONFLICT),
+            (8002, CODE_CONFLICT),
+            (8022, CODE_CONFLICT),
+            (8028, CODE_CONFLICT),
+            (9007, CODE_CONFLICT),
+            (1146, CODE_DATABASE_ERROR),
+        ] {
+            let err = server(number, "Duplicate entry 'secret@x' for key 'users.email' SELECT ...");
+            let (code, msg, num) = classify_db_error(&err);
+            assert_eq!((code, num), (want, Some(number)), "{number}");
+            assert!(!msg.contains("secret") && !msg.contains("SELECT"), "{number}: the message leaks: {msg}");
+        }
+        // Errors without a server number are masked.
+        for err in [DbError::Unavailable("bad connection".into()), DbError::Other("context deadline exceeded".into())] {
+            assert_eq!(classify_db_error(&err), (CODE_DATABASE_ERROR, GENERIC, None), "{err}");
+        }
+    }
+
+    async fn view(debug: bool) -> Arc<RoleView> {
+        let yaml = format!("server: {{debug: {debug}}}\nroles: {{r: {{tables: {{t: {{select: true}}}}}}}}\n");
+        let g = Gate::offline(catalog(vec![Table::new("t", false, vec![pk("id", "bigint")])]), &yaml).await;
+        g.unwrap_or_else(|e| panic!("build: {e}")).view("r").clone()
+    }
+
+    #[tokio::test]
+    async fn db_errors_are_masked_unless_debug() {
+        let raw = || server(1062, "Duplicate entry 'ada@example.com' for key 'users.email'");
+        let extension = |e: &FieldError, key: &str| e.extensions.as_ref().and_then(|x| x.get(key)).cloned();
+
+        let masked = view(false).await.db_err(raw());
+        assert_eq!(masked.message, "unique constraint violated: a row with the same key already exists");
+        assert_eq!(masked.code(), Some(CODE_CONSTRAINT_VIOLATION));
+        assert_eq!(extension(&masked, "db_error_number"), None, "the error number is debug-only");
+
+        let debug = view(true).await.db_err(raw());
+        assert_eq!(debug.message, "Error 1062 (HY000): Duplicate entry 'ada@example.com' for key 'users.email'");
+        assert_eq!(debug.code(), Some(CODE_CONSTRAINT_VIOLATION));
+        assert_eq!(extension(&debug, "db_error_number"), Some(Value::Int(1062)));
+    }
+}

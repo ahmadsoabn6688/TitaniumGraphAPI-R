@@ -41,6 +41,17 @@ fn name_collisions() {
     }
 }
 
+/// A table named `<t>_mutation_response` does not fail the build: `<t>`'s
+/// response type takes the next free numbered name.
+#[test]
+fn mutation_response_name_collision() {
+    let r = reserve(&["x", "x_mutation_response"])
+        .unwrap_or_else(|e| panic!("a table named <t>_mutation_response must not fail the build: {e}"));
+    let name = |t: &str| r.mut_resp.get(t).map(|n| n.to_string());
+    assert_eq!(name("x").as_deref(), Some("x_mutation_response_1"));
+    assert_eq!(name("x_mutation_response").as_deref(), Some("x_mutation_response_mutation_response"));
+}
+
 /// No per-table type suffix may be a proper suffix of another, or tables
 /// `<t>` and `<t>_<x>` would generate the same type name (the collision check
 /// would then reject a valid schema).

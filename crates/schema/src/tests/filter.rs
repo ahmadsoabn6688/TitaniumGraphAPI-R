@@ -4,18 +4,21 @@
 //! through variables would arrive.
 
 use gqlgate_catalog::{Catalog, Column, Table};
+use gqlgate_db::Db;
 use gqlgate_graphql::{FieldError, Schema, TypeDef, Value};
 use gqlgate_rbac::Identity;
 
 use crate::filter::MAX_REL_FILTER_DEPTH;
 use crate::hooks::Hooks;
 use crate::sql::Condition;
-use crate::testutil::{Gate, col, field, fk, gate_on, input_field, json_map, pk, with_db, with_gate};
+use crate::testutil::{
+    Fault, FaultProxy, Gate, build_on, col, config, field, fk, gate_on, input_field, json_map, pk, with_db, with_gate,
+};
 
 /// A small blog schema with every relationship shape: posts.author_id ->
 /// users (object), users <- posts/comments (array), and the self-referential
 /// users.manager_id -> users.
-fn blog() -> Catalog {
+pub(super) fn blog() -> Catalog {
     let table = |name: &str, columns, foreign_keys| Table { foreign_keys, ..Table::new(name, false, columns) };
     let email = Column { collation: "utf8mb4_general_ci".into(), ..col("email", "varchar(50)") };
     let comments = table(
@@ -508,6 +511,94 @@ async fn custom_operators_are_dry_run() {
         let bad = ok.replace("YEAR(", "YEARR(");
         let err = gate_on(&db, &schema, &bad, Hooks::default()).await.err().expect("must fail");
         assert!(err.starts_with(r#"custom operator "_year_eq": sql does not run on the database: "#), "{err}");
+    })
+    .await;
+}
+
+/// Builds `yaml` on the database through a [`FaultProxy`] that applies
+/// `fault` (pattern, fault). Database calls of the build time out after a
+/// second.
+async fn through_proxy(
+    db: &Db,
+    schema: &str,
+    yaml: &str,
+    fault: Option<(&str, Fault)>,
+) -> (Result<Gate, String>, FaultProxy) {
+    let (via, proxy) = FaultProxy::open(schema).await;
+    if let Some((pattern, fault)) = fault {
+        proxy.on(pattern, fault);
+    }
+    let mut cfg = config(yaml);
+    cfg.database.query_timeout_seconds = 1;
+    (build_on(db, via, schema, cfg, Hooks::default()).await, proxy)
+}
+
+/// The dry run of a role's select filter: a filter the database rejects
+/// withholds the relationships into its table, while trouble of the
+/// database itself (a timeout, the network, a lock wait, a TiKV timeout)
+/// fails the build, so a reload keeps the previous schema instead of
+/// publishing one with fields silently missing.
+#[tokio::test]
+async fn role_filter_dry_run_errors() {
+    with_db(&BLOG_DDL[..2], |db, schema| async move {
+        let yaml = role(r#"users: {select: {allow: true, filter: "is_public = 1"}}"#);
+        let dry_run = format!("SELECT 1 FROM `{schema}`.`users` WHERE (is_public = 1) LIMIT 0");
+
+        let (g, proxy) = through_proxy(&db, &schema, &yaml, None).await;
+        let g = g.unwrap_or_else(|e| panic!("build: {e}"));
+        assert!(offers(&g, "posts", "author"), "verified: relationships into users are offered");
+        assert!(proxy.statements().contains(&dry_run), "{:?}", proxy.statements());
+
+        for code in [1054, 1064, 1146, 1305] {
+            let (g, _) = through_proxy(&db, &schema, &yaml, Some((&dry_run, Fault::Error(code, "bad filter")))).await;
+            let g = g.unwrap_or_else(|e| panic!("error {code}: the build must succeed: {e}"));
+            assert!(!offers(&g, "posts", "author"), "error {code}: author must be withheld");
+        }
+
+        let prefix = r#"building schema for role "r": table "users": verifying the select filter: "#;
+        for (name, fault, detail) in [
+            ("timeout", Fault::Stall, "context deadline exceeded"),
+            ("network", Fault::Hangup, ""),
+            (
+                "lock wait",
+                Fault::Error(1205, "Lock wait timeout exceeded"),
+                "Error 1205 (HY000): Lock wait timeout exceeded",
+            ),
+            ("tikv", Fault::Error(9002, "TiKV server timeout"), "Error 9002 (HY000): TiKV server timeout"),
+        ] {
+            match through_proxy(&db, &schema, &yaml, Some((&dry_run, fault))).await.0 {
+                Ok(_) => panic!("{name}: the build must fail"),
+                Err(e) => assert!(e.starts_with(prefix) && e.ends_with(detail), "{name}: {e}"),
+            }
+        }
+    })
+    .await;
+}
+
+/// The probe of the collation framework decides how the case-insensitive
+/// operators are rendered; a probe that fails fails the build.
+#[tokio::test]
+async fn collation_probe() {
+    const PROBE: &str = "SELECT _utf8mb4'A' COLLATE utf8mb4_general_ci LIKE _utf8mb4'a'";
+    let icontains = r#"{"email": {"_icontains": "ada"}}"#;
+    with_db(&BLOG_DDL[..1], move |db, schema| async move {
+        let yaml = role("");
+        let (g, proxy) = through_proxy(&db, &schema, &yaml, None).await;
+        let g = g.unwrap_or_else(|e| panic!("build: {e}"));
+        assert!(proxy.statements().iter().any(|s| s == PROBE), "{:?}", proxy.statements());
+        assert_eq!(compiled(&g, "users", icontains).0, "`email` LIKE ? ESCAPE '!'", "new collation framework");
+
+        // Old framework: *_ci compares as binary, so LOWER() on both sides.
+        let (g, _) = through_proxy(&db, &schema, &yaml, Some((PROBE, Fault::Rewrite("SELECT 0")))).await;
+        let g = g.unwrap_or_else(|e| panic!("build: {e}"));
+        assert_eq!(compiled(&g, "users", icontains).0, "LOWER(`email`) LIKE LOWER(?) ESCAPE '!'");
+
+        for fault in [Fault::Hangup, Fault::Error(1105, "connection refused")] {
+            match through_proxy(&db, &schema, &yaml, Some((PROBE, fault.clone()))).await.0 {
+                Ok(_) => panic!("{fault:?}: a failed probe must fail the build"),
+                Err(e) => assert!(e.starts_with("checking collation support: "), "{fault:?}: {e}"),
+            }
+        }
     })
     .await;
 }

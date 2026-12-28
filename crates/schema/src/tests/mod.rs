@@ -5,6 +5,7 @@ mod builder;
 mod collisions;
 mod filter;
 mod model;
+mod mutation_schema;
 mod natives;
 mod projection;
 mod reading;
