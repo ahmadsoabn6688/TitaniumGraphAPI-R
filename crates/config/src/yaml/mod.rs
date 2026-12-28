@@ -15,6 +15,9 @@ mod reader;
 mod resolve;
 mod scanner;
 
+#[cfg(feature = "bench-internals")]
+pub mod bench; // re-exported by lib.rs as `bench_internals`
+
 pub(crate) use decode::{
     Decoder, Fatal, Fields, Target, decode_known_fields, yaml_fields, yaml_shorthand, yaml_struct,
 };

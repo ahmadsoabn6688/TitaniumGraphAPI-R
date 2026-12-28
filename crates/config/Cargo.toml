@@ -11,3 +11,7 @@ base64.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[features]
+# Exposes the YAML reader to the benchmarks in bench/ (not an API).
+bench-internals = []

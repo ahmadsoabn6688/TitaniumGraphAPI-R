@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "hooks", "cmd/gqlgate"]
+# The benchmarks pull in other GraphQL and YAML crates; they have their own
+# lockfile so none of that reaches the gateway build.
+exclude = ["bench"]
 
 [workspace.package]
 version = "1.0.0"
