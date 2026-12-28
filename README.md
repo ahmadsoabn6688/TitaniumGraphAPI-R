@@ -2316,6 +2316,13 @@ introspection, and the same or more on queries the database dominates. That is
 latency. Peak memory stays under 25 MiB. The numbers, the method and the
 script to rerun them are in [`bench/gateway/`](bench/gateway/README.md).
 
+The hand-written GraphQL engine and YAML reader were also measured against
+standard crates ([`bench/RESULTS.md`](bench/RESULTS.md)). The GraphQL engine
+parses and validates 2.4 to 9 times faster than apollo-parser,
+apollo-compiler and async-graphql-parser. The YAML reader accepts and rejects
+exactly what Go's yaml.v3 does on all 402 cases of the YAML test suite. Both
+are kept because they give Go-identical behaviour and error messages.
+
 
 What the gateway does to save work, all described above: keyset pages instead
 of offsets, batched relationships and nested aggregates, only the selected
