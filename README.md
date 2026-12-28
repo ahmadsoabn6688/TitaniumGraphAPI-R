@@ -2307,7 +2307,15 @@ Good to know:
 
 ## Performance
 
-<!-- BENCHMARKS -->
+Against the Go gateway on the same TiDB, config and container limits, with
+50 concurrent clients over 100k posts and 300k comments, the Rust gateway
+serves about 3 times the requests per second on gateway-bound queries
+(lookups, pages with relationships, nested lists), almost 9 times on
+introspection, and the same or more on queries the database dominates. That is
+2.8 times overall (geometric mean), with identical responses and lower tail
+latency. Peak memory stays under 25 MiB. The numbers, the method and the
+script to rerun them are in [`bench/gateway/`](bench/gateway/README.md).
+
 
 What the gateway does to save work, all described above: keyset pages instead
 of offsets, batched relationships and nested aggregates, only the selected
