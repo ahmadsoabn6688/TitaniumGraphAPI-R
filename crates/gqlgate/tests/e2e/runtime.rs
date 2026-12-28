@@ -213,11 +213,12 @@ fn slow_setup() -> Setup {
     Setup::default().sql([view]).extra_yaml(SLOW_TABLES).roles_yaml(SLOW_ROLES)
 }
 
-/// Three 0.4s root fields; every one of them selects the slow column, which
-/// is only read when it is asked for.
+/// Three 0.4s root fields (the Go suite's request).
 async fn time_slow_fields(env: &Env, token: &str) -> Duration {
-    let q = "{ a: slow_users_by_pk(id: 1) { id slept } b: slow_users_by_pk(id: 2) { id slept }
-        c: slow_users_by_pk(id: 3) { id slept } }";
+    // As in the Go suite: SLEEP runs for every row the view produces, whatever
+    // the query selects, so each root field takes 0.4s.
+    let q = "{ a: slow_users_by_pk(id: 1) { id slept } b: slow_users_by_pk(id: 2) { id }
+        c: slow_users_by_pk(id: 3) { id } }";
     let start = Instant::now();
     let r = env.must_gql(token, q, json!({})).await;
     let took = start.elapsed();

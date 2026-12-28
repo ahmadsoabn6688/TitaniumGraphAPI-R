@@ -113,6 +113,29 @@ async fn routes_and_methods() {
     assert_eq!(f.request("GET", "/graphql", &html, "").await.status, 405);
 }
 
+/// With `jwt.role_header` set, that header selects the role and the default
+/// `X-Gqlgate-Role` means nothing (Go: TestIdentifyRoleHeaderCustomName).
+#[tokio::test]
+async fn test_custom_role_header_replaces_the_default() {
+    let mut cfg = config("", "");
+    cfg.jwt.role_header = "X-Role".into();
+    cfg.jwt.allowed_roles_claim = "roles".into();
+    let f = Fixture::with(cfg).await;
+    let claims = [("role", "viewer"), ("roles", "editor, anonymous"), ("sub", "1")];
+    let token =
+        gqlgate_auth::sign_token(&f.state().cfg.jwt, claims.into_iter().map(|(k, v)| (k.into(), v.into())).collect())
+            .unwrap();
+    let bearer = format!("Bearer {token}");
+    let role = async |headers: &[(&str, &str)]| {
+        let mut all = vec![("Authorization", bearer.as_str()), ("Content-Type", "application/json")];
+        all.extend_from_slice(headers);
+        f.request("POST", "/graphql", &all, r#"{"query": "{ role }"}"#).await.body.trim_end().to_owned()
+    };
+    assert_eq!(role(&[("X-Role", "anonymous")]).await, r#"{"data":{"role":"anonymous"}}"#);
+    assert_eq!(role(&[("X-Gqlgate-Role", "anonymous")]).await, r#"{"data":{"role":"viewer"}}"#);
+    assert_eq!(role(&[]).await, r#"{"data":{"role":"viewer"}}"#);
+}
+
 /// The role header must pass a CORS preflight, or browser clients could not
 /// select a role.
 #[tokio::test]

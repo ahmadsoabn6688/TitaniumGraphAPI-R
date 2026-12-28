@@ -172,8 +172,13 @@ async fn upgrade_responses() {
         }
         String::from_utf8_lossy(&out).into_owned()
     };
-    let (a, _) = answer(raw);
+    let (a, frames) = answer(raw);
     assert_eq!((a.status, a.header("upgrade"), a.header("connection")), (101, "websocket", "Upgrade"));
+    // The close frame: 0x88 (read lossily as U+FFFD), the payload length,
+    // code 4406 (0x11 0x36) and the reason.
+    let reason = "Subprotocol not acceptable";
+    let length = char::from(u8::try_from(2 + reason.len()).unwrap());
+    assert!(frames.ends_with(&format!("\u{fffd}{length}\u{11}6{reason}")), "close frame: {:?}", frames.as_bytes());
     assert_eq!(a.header("sec-websocket-accept"), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     assert_eq!(a.header("sec-websocket-protocol"), "");
     // Not a proper handshake.

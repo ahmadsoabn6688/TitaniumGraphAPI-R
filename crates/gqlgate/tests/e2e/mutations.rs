@@ -336,9 +336,12 @@ async fn test_returning_keys() {
     let Some(env) = Env::new(setup).await else { return };
     let admin = env.token("admin", 4);
 
-    // AUTO_RANDOM ids exceed 2^53: they are compared exactly, by their
-    // digits in the response (a JSON number or a string).
-    let digits = |v: &serde_json::Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    // AUTO_RANDOM ids exceed 2^53: they must be JSON numbers (BigInt is a
+    // number on the wire) and are compared exactly, by their digits.
+    let digits = |v: &serde_json::Value| {
+        assert!(v.is_u64() || v.is_i64(), "an id must be a JSON integer: {v}");
+        v.to_string()
+    };
     const BY_NAME: &str = "SELECT CAST(id AS CHAR) FROM events WHERE name = ?";
     let q = r#"mutation { insert_events(objects: [{name: "one"}, {name: "two"}, {name: "three"}]) { affected_rows returning { id name } } }"#;
     let r = env.must_gql(&admin, q, json!({})).await;
