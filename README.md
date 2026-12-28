@@ -13,8 +13,8 @@ HTTP and WebSocket behaviour. What does differ is listed in
 It is built for TiDB: collection reads use keyset cursor pagination on the
 clustered primary key (a range scan without a sort), and it uses TiDB's
 `APPROX_COUNT_DISTINCT`, `AUTO_RANDOM` keys and `VECTOR` distance functions.
-TiDB is the only supported database. It is not part of this repository: you
-point the gateway at a TiDB you already have.
+TiDB is the only supported database. `docker compose up` starts a demo TiDB
+with a small blog schema; for real use you point the gateway at your own.
 
 GQL Gate only **verifies** tokens. Signup, login and issuing tokens are your
 application's job: sign JWTs with the same secret (or key pair) and the
@@ -109,39 +109,24 @@ supergraph of data connectors. It covers a useful subset of what Hasura DDN
 
 ## Quickstart
 
-You need Docker with the Compose plugin, and a TiDB you can connect to (for a
-local one, for example `tiup playground`). From the root of this repository:
-
-**1. Load the demo schema (optional).** [`gqlgate.yaml`](gqlgate.yaml)
-describes the small blog schema of [`example/seed.sql`](example/seed.sql). To
-try it, load that file with a MySQL client:
-
-> [!WARNING]
-> `example/seed.sql` **drops the database `appdb` and creates it again**.
-> Everything in an existing `appdb` is lost, and nothing asks for confirmation.
-> Load it only into a development server. To use another database name, change
-> the `DROP DATABASE`, `CREATE DATABASE` and `USE` lines at the top of the file
-> and set `database.schema` (or `GQLGATE_DB_SCHEMA`) to match.
-
-```sh
-mysql -h 127.0.0.1 -P 4000 -u root < example/seed.sql
-```
-
-**2. Start the gateway.**
+You need Docker with the Compose plugin. From the root of this repository:
 
 ```sh
 docker compose up --build
 ```
 
-This compiles the gateway with your `hooks/` directory, connects to the
-database, introspects the schema, and serves **http://localhost:8080/graphql**
-(GraphiQL in the browser). It starts only the gateway. As shipped,
-`gqlgate.yaml` looks for a TiDB on your own machine, port 4000
-(`host.docker.internal` from inside the container), user `root` without a
-password. If the database is not up yet, the gateway keeps trying for
-`database.startup_wait_seconds`.
+That is the whole setup. It compiles the gateway with your `hooks/` directory,
+starts a demo TiDB, loads the blog schema of
+[`example/seed.sql`](example/seed.sql) into it, introspects it, and serves
+**http://localhost:8080/graphql** (GraphiQL in the browser). The first build
+compiles the Rust code and takes a few minutes; later builds reuse it.
 
-**3. Get a development token** (in the demo, user `1` is an author and `4` an
+The demo data survives restarts (a Docker volume holds it). The seeder loads it
+only into an empty schema; reload it with
+`docker compose run --rm -e GQLGATE_SEED_FORCE=1 seed`, and remove everything
+with `docker compose down -v`.
+
+**Get a development token** (in the demo, user `1` is an author and `4` an
 admin) and paste `{"Authorization": "Bearer <token>"}` into GraphiQL's Headers
 tab:
 
@@ -184,16 +169,17 @@ subscription { posts_aggregate { count } }
 
 Pass the connection through the environment, or put it in a `.env` file next to
 `docker-compose.yml` (copy [`.env.example`](.env.example)). These variables
-**take priority over `gqlgate.yaml`**:
+**take priority over `gqlgate.yaml`**. `--no-deps` starts only the gateway,
+without the demo TiDB and its seeder:
 
 ```sh
-GQLGATE_DB_HOST=my-tidb.internal \
-GQLGATE_DB_PORT=4000 \
-GQLGATE_DB_USER=svc_gql \
-GQLGATE_DB_PASSWORD=... \
-GQLGATE_DB_SCHEMA=mydb \
-  docker compose up --build
+GQLGATE_DB_HOST=my-tidb.internal GQLGATE_DB_PORT=4000 GQLGATE_DB_USER=svc_gql GQLGATE_DB_PASSWORD=... GQLGATE_DB_SCHEMA=mydb   docker compose up --build --no-deps gqlgate
 ```
+
+A TiDB on your own machine is `host.docker.internal` from inside the
+container. The demo seeder never touches your database: its config
+([`example/gqlgate.demo-seed.yaml`](example/gqlgate.demo-seed.yaml)) is pinned
+to the compose `tidb` service, and it refuses any host that is not local.
 
 You can also edit `database.*` in the YAML. For a schema other than the demo's
 you need your own `tables:`, `native_queries:` and `roles:` sections as well:
@@ -229,7 +215,9 @@ With Rust 1.90 or later and a C compiler (for the cryptography library):
 
 ```sh
 export GQLGATE_JWT_SECRET=dev-secret-change-me-0123456789abcdef
-cargo run --release -p gqlgate-cmd -- -config example/gqlgate.yaml
+# load the demo schema into a TiDB on 127.0.0.1:4000 (drops `appdb`)
+cargo run --release -p gqlgate-cmd --bin gqlgate-seed -- -config example/gqlgate.yaml -file example/seed.sql
+cargo run --release -p gqlgate-cmd --bin gqlgate -- -config example/gqlgate.yaml
 ```
 
 [`example/gqlgate.yaml`](example/gqlgate.yaml) is a smaller config for the same
@@ -1151,12 +1139,15 @@ gqlgate.yaml         the config you edit (mounted into the container)
 hooks/               YOUR compiled-in hooks and fields: every hooks/src/*.rs file
                      (auth.rs; signup.rs.sample and avatar.rs.sample to rename);
                      hooks/Cargo.toml lists the crates they use
-docker-compose.yml   builds and runs the gateway (no database)
+docker-compose.yml   builds and runs the gateway, a demo TiDB and its seeder
 .env.example         connection and secret for docker compose; copy it to .env
 Dockerfile           builds the gateway with hooks/ into a small non-root image
 deploy/kubernetes/   Deployment, Service, autoscaler, disruption budget, Ingress
-example/             the demo schema (seed.sql) and two smaller configs
-cmd/gqlgate/         the command: serve, -print-token, -healthcheck
+deploy/kubernetes-demo/  the same on a local cluster, with a demo TiDB and seed Job
+example/             the demo schema (seed.sql), the seeder's pinned config and
+                     two smaller configs
+cmd/gqlgate/         the commands: gqlgate (serve, -print-token, -healthcheck)
+                     and gqlgate-seed (loads the demo schema)
 crates/
   gqlgate/           the library: Gate (open, reload, serve, startup retry),
                      Registry, prelude, logging; tests/e2e is the end-to-end suite
@@ -2234,7 +2225,7 @@ r.object_field(ObjectField {
 ### Docker image
 
 The [`Dockerfile`](Dockerfile) compiles the workspace, hooks included, and
-copies the one binary into a distroless image: no shell, no package manager,
+copies the gateway and the demo seeder into a distroless image: no shell, no package manager,
 user 65532. The layers are ordered so that a changed hook recompiles only
 `hooks/` and the command, not the gateway or its dependencies.
 
@@ -2261,6 +2252,23 @@ Before going to production, turn off `server.graphiql`, `server.debug` and
 roles need.
 
 ### Kubernetes
+
+**Try it on a local cluster** (Docker Desktop, kind or minikube):
+[`deploy/kubernetes-demo/`](deploy/kubernetes-demo/kustomization.yaml) runs a
+TiDB, loads the demo schema with a Job, and runs the gateway, in the namespace
+`gqlgate-demo`:
+
+```sh
+docker build -t gqlgate:local .
+kind load docker-image gqlgate:local   # kind only (minikube: minikube image load gqlgate:local)
+kubectl apply -k deploy/kubernetes-demo
+kubectl -n gqlgate-demo port-forward svc/gqlgate 8080:80
+```
+
+GraphiQL is then on http://localhost:8080/graphql. `kubectl delete namespace
+gqlgate-demo` removes it.
+
+**For production**:
 
 [`deploy/kubernetes/`](deploy/kubernetes/kustomization.yaml) holds a
 Deployment (probes on `/healthz`, non-root, read-only file system), a Service, a
@@ -2482,6 +2490,10 @@ changing its clients. These things differ on purpose.
 - **Hot reload** also applies a changed `server.debug` to the log level and a
   changed secret to `sign_token`, and does not miss an edit made while the
   gateway starts or reloads.
+- **The demo seeder keeps your data.** Like the Go version, `docker compose up`
+  starts a demo TiDB and seeds it, but the seeder loads only an empty schema,
+  so a restart keeps what you changed (`GQLGATE_SEED_FORCE=1` reloads). It
+  also splits the SQL correctly around semicolons in strings and comments.
 - **Operations**: `-healthcheck`, JSON logs, `RUST_LOG`, HTTP/2 without TLS, a
   distroless image and Kubernetes manifests.
 - **Predictable output**: response fields come in the order they were
@@ -2490,10 +2502,6 @@ changing its clients. These things differ on purpose.
 
 **Other differences**
 
-- **No database in the repository.** The Go version's compose file started a
-  demo TiDB and a seeding tool. Here you bring the TiDB and load
-  `example/seed.sql` yourself; no tool guards against loading it into the wrong
-  server.
 - **Hooks are Rust.** Go hook files have to be rewritten. Each file fills a
   `Registry` passed to it instead of a global one, definitions of custom types
   are listed in `types`, new crates are added to `hooks/Cargo.toml` by hand, and

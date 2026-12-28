@@ -2,17 +2,19 @@
 # compiles the gateway (including your hooks/ directory), introspects the
 # schema below, and serves GraphQL + GraphiQL on http://localhost:8080/graphql.
 #
-# Out of the box this points at a TiDB on this machine (port 4000) holding the
-# demo blog schema of example/seed.sql. To use YOUR database, change database.*
-# and the tables/roles below, or set GQLGATE_DB_HOST, _PORT, _USER, _PASSWORD
-# and _SCHEMA in the environment (or .env): they win over this file.
+# Out of the box this points at the demo TiDB that docker compose starts
+# (service `tidb`), loaded with the blog schema of example/seed.sql. To use
+# YOUR database, set GQLGATE_DB_HOST, _PORT, _USER, _PASSWORD and _SCHEMA in
+# the environment or .env (they win over this file) and start only the
+# gateway: `docker compose up --build --no-deps gqlgate`. Then replace the
+# tables/roles below with your own.
 #
 # Changes here need no rebuild: with server.hot_reload the gateway picks them
 # up when you save. Only new or changed files in hooks/ need `--build`.
 version: 1
 
 database:
-  host: host.docker.internal  # this machine, seen from the container; or your TiDB host
+  host: tidb              # the compose demo TiDB; or your TiDB host
   port: 4000
   user: root
   password: ""

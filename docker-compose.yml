@@ -1,21 +1,56 @@
-# Runs the gateway against YOUR TiDB:
+# One command runs everything:
 #
 #   docker compose up --build
 #
-# compiles the gateway (with your hooks/ directory baked in), introspects the
-# schema named in gqlgate.yaml, and serves GraphQL + GraphiQL at
-# http://localhost:8080/graphql
-#
-# Which database: database.* in gqlgate.yaml, or GQLGATE_DB_* in the
-# environment or a .env file next to this file (see .env.example), which take
-# PRIORITY over gqlgate.yaml. A TiDB on this machine is reached as
-# host.docker.internal. For the demo schema, load example/seed.sql into it.
+# That compiles the gateway (with your hooks/ directory baked in), starts a
+# demo TiDB, loads the small blog schema of example/seed.sql into it,
+# introspects it, and serves GraphQL + GraphiQL at http://localhost:8080/graphql
 #
 # Get a dev token (demo schema: user 1 = author, 4 = admin):
 #
 #   docker compose exec gqlgate gqlgate -config /etc/gqlgate/gqlgate.yaml -print-token 1
+#
+# Using YOUR OWN TiDB instead of the demo one: set GQLGATE_DB_* in the
+# environment or a .env file next to this file (see .env.example), which take
+# PRIORITY over gqlgate.yaml, and start only the gateway:
+#
+#   docker compose up --build --no-deps gqlgate
+#
+# A TiDB on this machine is reached as host.docker.internal. The demo `tidb`
+# and `seed` services never touch your database: the seeder has its own config
+# pinned to the internal `tidb` host and refuses any other.
 
 services:
+  tidb:
+    image: pingcap/tidb:v8.5.6
+    restart: unless-stopped
+    ports:
+      - "4000:4000"    # SQL
+      - "10080:10080"  # status and metrics
+    volumes:
+      - tidb-data:/tmp/tidb
+
+  # Demo only: loads example/seed.sql into the internal TiDB once. On later
+  # starts it sees the tables and leaves them (and your changes) alone; run
+  # `docker compose run --rm -e GQLGATE_SEED_FORCE=1 seed` to reload.
+  seed:
+    build: .
+    image: gqlgate:local
+    entrypoint: ["gqlgate-seed"]
+    command: ["-config", "/etc/gqlgate/demo-seed.yaml", "-file", "/etc/gqlgate/seed.sql"]
+    environment:
+      GQLGATE_JWT_SECRET: ${GQLGATE_JWT_SECRET:-dev-secret-change-me-0123456789abcdef}
+      GQLGATE_SEED_FORCE:
+    volumes:
+      - ./example/gqlgate.demo-seed.yaml:/etc/gqlgate/demo-seed.yaml:ro
+      - ./example/seed.sql:/etc/gqlgate/seed.sql:ro
+    depends_on:
+      - tidb
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
   gqlgate:
     build: .
     image: gqlgate:local
@@ -25,13 +60,13 @@ services:
       # For development only: anyone who knows the secret can sign tokens. Set
       # your own (at least 32 bytes) in .env.
       GQLGATE_JWT_SECRET: ${GQLGATE_JWT_SECRET:-dev-secret-change-me-0123456789abcdef}
-      # Without a value: passed on when set (in the shell or .env), otherwise
-      # not set at all, so that gqlgate.yaml decides.
-      GQLGATE_DB_HOST:
-      GQLGATE_DB_PORT:
-      GQLGATE_DB_USER:
-      GQLGATE_DB_PASSWORD:
-      GQLGATE_DB_SCHEMA:
+      # The demo TiDB unless you set your own; these win over gqlgate.yaml.
+      GQLGATE_DB_HOST: ${GQLGATE_DB_HOST:-tidb}
+      GQLGATE_DB_PORT: ${GQLGATE_DB_PORT:-4000}
+      GQLGATE_DB_USER: ${GQLGATE_DB_USER:-root}
+      GQLGATE_DB_PASSWORD: ${GQLGATE_DB_PASSWORD:-}
+      GQLGATE_DB_SCHEMA: ${GQLGATE_DB_SCHEMA:-appdb}
+      # Without a value: passed on when set (in the shell or .env).
       GQLGATE_WAIT_DB:
       GQLGATE_LOG_FORMAT:
       RUST_LOG:
@@ -42,7 +77,14 @@ services:
     extra_hosts:
       # Docker Desktop knows this name anyway; on Linux it needs this line.
       - "host.docker.internal:host-gateway"
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+        required: false
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
+
+volumes:
+  tidb-data:

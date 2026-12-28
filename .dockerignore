@@ -6,6 +6,10 @@
 !crates
 !hooks
 !cmd
+# The demo, baked into the image for the compose and Kubernetes demos.
+!gqlgate.yaml
+!example/seed.sql
+!example/gqlgate.demo-seed.yaml
 crates/*/tests
 **/target
 **/.env

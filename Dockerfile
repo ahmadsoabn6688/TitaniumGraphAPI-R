@@ -1,4 +1,5 @@
-# Builds the gqlgate gateway WITH the files in hooks/src/ compiled in.
+# Builds the gqlgate gateway WITH the files in hooks/src/ compiled in, and the
+# demo seeder.
 #
 # Rebuild (`docker compose up --build`) only when hooks/ or the source changes;
 # gqlgate.yaml is mounted at run time and hot-reloaded. The layers below are
@@ -14,9 +15,11 @@ ARG CARGO_BUILD_JOBS=default
 # Cargo.lock does, so the dependencies stay cached otherwise.
 FROM base AS manifests
 COPY . .
-RUN find crates hooks cmd -type f ! -name Cargo.toml -delete \
+# The demo files go too: editing them must not rebuild the dependencies.
+RUN rm -rf example gqlgate.yaml \
+ && find crates hooks cmd -type f ! -name Cargo.toml -delete \
  && for m in crates/*/ hooks/; do mkdir -p "$m/src" && : > "$m/src/lib.rs"; done \
- && for m in hooks/build.rs cmd/gqlgate/src/main.rs; do mkdir -p "$(dirname "$m")" && echo 'fn main() {}' > "$m"; done
+ && for m in hooks/build.rs cmd/gqlgate/src/main.rs cmd/gqlgate/src/bin/gqlgate-seed.rs; do mkdir -p "$(dirname "$m")" && echo 'fn main() {}' > "$m"; done
 
 # Every step builds the same package, so that cargo resolves the same features.
 # A hook that needs a new crate changes hooks/Cargo.toml only; Cargo.lock is
@@ -37,7 +40,11 @@ RUN --mount=type=cache,id=gqlgate-cargo,target=/usr/local/cargo/registry \
 
 # glibc, CA certificates and nothing else: no shell, no package manager.
 FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=build /src/target/release/gqlgate /usr/local/bin/gqlgate
+# gqlgate-seed loads the demo schema (docker compose runs it before the gateway).
+COPY --from=build /src/target/release/gqlgate /src/target/release/gqlgate-seed /usr/local/bin/
+# The demo: its schema, the seeder's pinned config and the gateway config
+# that describes it. `docker compose up` and deploy/kubernetes-demo use them.
+COPY example/seed.sql example/gqlgate.demo-seed.yaml gqlgate.yaml /usr/share/gqlgate/demo/
 EXPOSE 8080
 # The start period covers database.startup_wait_seconds.
 HEALTHCHECK --interval=10s --timeout=5s --start-period=90s --start-interval=1s \

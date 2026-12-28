@@ -14,3 +14,9 @@ tokio.workspace = true
 [[bin]]
 name = "gqlgate"
 path = "src/main.rs"
+
+# Loads example/seed.sql for the demo (docker compose runs it before the
+# gateway starts).
+[[bin]]
+name = "gqlgate-seed"
+path = "src/bin/gqlgate-seed.rs"

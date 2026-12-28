@@ -1,0 +1,37 @@
+# Loads the demo schema into the demo TiDB once; the seeder waits for TiDB
+# and leaves a schema that already has tables alone. Its config, baked into
+# the image, is pinned to the host `tidb`.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gqlgate-seed
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: seed
+          image: gqlgate:local
+          imagePullPolicy: IfNotPresent
+          command: ["gqlgate-seed"]
+          args:
+            - -config
+            - /usr/share/gqlgate/demo/gqlgate.demo-seed.yaml
+            - -file
+            - /usr/share/gqlgate/demo/seed.sql
+          envFrom:
+            - secretRef:
+                name: gqlgate-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

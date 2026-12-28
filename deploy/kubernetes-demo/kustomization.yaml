@@ -1,0 +1,60 @@
+# The demo on a local cluster (Docker Desktop, kind, minikube): a TiDB, the
+# demo schema of example/seed.sql and the gateway, in the namespace
+# gqlgate-demo. From the root of the repository:
+#
+#   docker build -t gqlgate:local .
+#   kind load docker-image gqlgate:local       # kind only; minikube: minikube image load
+#   kubectl apply -k deploy/kubernetes-demo
+#   kubectl -n gqlgate-demo port-forward svc/gqlgate 8080:80
+#
+# GraphiQL is then on http://localhost:8080/graphql. Remove it all with
+# `kubectl delete namespace gqlgate-demo`. For production use deploy/kubernetes
+# instead (your own TiDB, image and Secret).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: gqlgate-demo
+
+resources:
+  - namespace.yaml
+  - ../kubernetes
+  - tidb.yaml
+  - seed-job.yaml
+
+# The locally built image, not the registry one deploy/kubernetes names.
+images:
+  - name: registry.example.com/gqlgate
+    newName: gqlgate
+    newTag: local
+
+# Development values only: anyone who knows this secret can sign tokens.
+secretGenerator:
+  - name: gqlgate-secrets
+    literals:
+      - GQLGATE_JWT_SECRET=dev-secret-change-me-0123456789abcdef
+      - GQLGATE_DB_HOST=tidb
+      - GQLGATE_DB_USER=root
+      - GQLGATE_DB_PASSWORD=
+
+patches:
+  # One pod with the demo config baked into the image (GraphiQL on).
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: gqlgate
+      spec:
+        replicas: 1
+        template:
+          spec:
+            containers:
+              - name: gqlgate
+                imagePullPolicy: IfNotPresent
+                args: ["-config", "/usr/share/gqlgate/demo/gqlgate.yaml"]
+  # No autoscaler: the demo runs one pod.
+  - patch: |-
+      $patch: delete
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: gqlgate
