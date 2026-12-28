@@ -2,7 +2,9 @@
 //! arguments, JWT claims, JSON documents and resolver results.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use crate::fast::HashMap;
 use std::fmt;
 use std::sync::Arc;
 

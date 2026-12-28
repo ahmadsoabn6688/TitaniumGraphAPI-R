@@ -2339,13 +2339,26 @@ Good to know:
 ## Performance
 
 Against the Go gateway on the same TiDB, config and container limits, with
-50 concurrent clients over 100k posts and 300k comments, the Rust gateway
-serves about 3 times the requests per second on gateway-bound queries
-(lookups, pages with relationships, nested lists), almost 9 times on
-introspection, and the same or more on queries the database dominates. That is
-2.8 times overall (geometric mean), with identical responses and lower tail
-latency. Peak memory stays under 25 MiB. The numbers, the method and the
-script to rerun them are in [`bench/gateway/`](bench/gateway/README.md).
+50 concurrent clients over 100k posts and 300k comments, the Rust gateway uses
+2.3 to 7 times less CPU per request (170 times less for introspection, which
+it answers from a cache) and serves 3 to 16 times the requests per second on
+gateway-bound queries, with far lower tail latency. Queries the database
+dominates run at what TiDB delivers. The numbers, the method and the scripts
+are in [`bench/gateway/`](bench/gateway/README.md).
+
+What makes it fast, besides what the sections above describe (keyset pages,
+batched relationships and nested aggregates through the foreign-key index,
+only the selected columns read, prepared statements kept per connection,
+parsed queries kept per role):
+
+- the mimalloc allocator and foldhash for the maps hashed on every row;
+- whole-program optimization in the image (fat LTO; `--build-arg
+  RELEASE_LTO=thin` for faster builds while iterating on hooks);
+- introspection answered from encoded responses kept per role schema.
+
+Two settings matter most on your side: `jwt.role_lookup.cache_seconds`
+(otherwise every request looks the role up in the database), and indexes on
+the columns your role filters and `where` clauses use.
 
 The hand-written GraphQL engine and YAML reader were also measured against
 standard crates ([`bench/RESULTS.md`](bench/RESULTS.md)). The GraphQL engine
@@ -2354,12 +2367,6 @@ apollo-compiler and async-graphql-parser. The YAML reader accepts and rejects
 exactly what Go's yaml.v3 does on all 402 cases of the YAML test suite. Both
 are kept because they give Go-identical behaviour and error messages.
 
-
-What the gateway does to save work, all described above: keyset pages instead
-of offsets, batched relationships and nested aggregates, only the selected
-columns read from the database, only the selected aggregates computed,
-concurrent root fields, prepared statements kept per connection, and parsed
-queries kept per role.
 
 ## Testing
 

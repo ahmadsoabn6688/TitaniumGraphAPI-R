@@ -1,8 +1,8 @@
 //! Reading rows: SQL generation for lists, keyset pages, relationship batches
 //! and counts, and the root fields built on them.
 
+use gqlgate_graphql::fast::HashMap;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::NaiveDateTime;
@@ -337,7 +337,7 @@ impl RoleView {
         let mut extra = weights.len() + missing.len();
         let mut args = cond.args;
         let sql = match per_key_limit {
-            Some(0) => return Ok(HashMap::new()),
+            Some(0) => return Ok(HashMap::default()),
             Some(n) => {
                 // Rank rows within each parent partition and keep only the
                 // first n. The rank comes along and orders each bucket, which
@@ -394,7 +394,7 @@ impl RoleView {
         pairs.sort_by_key(|(r, _)| ranks.get(*r).copied().unwrap_or(0));
 
         let sigs: Vec<KeySig> = keys.iter().map(|k| KeySig::of(k)).collect();
-        let mut out: HashMap<KeySig, Vec<Row>> = HashMap::with_capacity(keys.len());
+        let mut out: HashMap<KeySig, Vec<Row>> = HashMap::with_capacity_and_hasher(keys.len(), Default::default());
         for (r, k) in pairs {
             if let (Some(row), Some(sig)) = (rows.get(r), sigs.get(k)) {
                 match out.get_mut(sig) {

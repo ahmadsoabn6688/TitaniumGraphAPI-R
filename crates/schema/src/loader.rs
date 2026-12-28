@@ -12,8 +12,8 @@
 //! has a scope of its own, so its `returning` subtree is read before the next
 //! mutation runs and never served from an earlier one's batch.
 
+use gqlgate_graphql::fast::{HashMap, HashSet};
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{NaiveDate, NaiveDateTime};
@@ -180,7 +180,7 @@ impl KeyIndex {
 
     /// The weights the rows bring along, by join column and value.
     fn known_weights(&self, rows: &[RowKey]) -> Weights {
-        let mut known = Weights::new();
+        let mut known = Weights::default();
         for r in rows {
             for ((i, _), w) in self.weighted().zip(&r.weights) {
                 if let Some(v) = r.vals.get(i).filter(|v| !v.is_null()) {
@@ -193,7 +193,7 @@ impl KeyIndex {
 
     /// The character key values whose weight no row told, each once.
     fn missing_weights(&self, keys: &[Vec<Value>], known: &Weights) -> Vec<(usize, Value)> {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut missing = Vec::new();
         for key in keys {
             for (i, _) in self.weighted() {
@@ -243,7 +243,7 @@ impl KeyIndex {
             };
             self.cols.iter().enumerate().map(part).collect::<Option<_>>().map(KeySig)
         };
-        let mut by_sig: HashMap<KeySig, Vec<usize>> = HashMap::with_capacity(keys.len());
+        let mut by_sig: HashMap<KeySig, Vec<usize>> = HashMap::with_capacity_and_hasher(keys.len(), Default::default());
         for (k, key) in keys.iter().enumerate() {
             if let Some(s) = sig(key) {
                 by_sig.entry(s).or_default().push(k);
@@ -367,7 +367,7 @@ struct Results<T> {
 
 impl<T: Clone + Send + 'static> RelLoader<T> {
     pub fn new(load: LoadFn<T>) -> Self {
-        let results = Results { loaded: HashSet::new(), by_key: HashMap::new(), err: None };
+        let results = Results { loaded: HashSet::default(), by_key: HashMap::default(), err: None };
         Self { queue: Mutex::default(), results: tokio::sync::Mutex::new(results), load }
     }
 

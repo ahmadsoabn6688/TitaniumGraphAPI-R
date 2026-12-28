@@ -33,6 +33,9 @@ use gqlgate::config::Config;
 
 use flags::{Flags, Parsed};
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let flags = match flags::parse(std::env::args().skip(1)) {

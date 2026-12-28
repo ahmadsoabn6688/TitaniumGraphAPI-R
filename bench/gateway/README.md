@@ -2,7 +2,50 @@
 
 Runs the Rust gateway and the Go gateway it replaces side by side. Both use the same TiDB, the same config and the same container limits. For every query the script first checks that both answer identically, then load-tests each in turn with [oha](https://github.com/hatoo/oha).
 
-## Results (2026-12-28)
+## After the optimization round (2026-12-28)
+
+What changed, each measured on its own (see below):
+- **mimalloc** as the global allocator. Allocation was 15–29% of the CPU in profiles.
+- **foldhash** for the maps hashed on every row: column names and relationship keys. It is several times faster than SipHash on short keys, and its random seed keeps hash values unpredictable.
+- **Whole-program optimization** in the image: fat LTO and one codegen unit. `--build-arg RELEASE_LTO=thin` builds faster while iterating on hooks.
+- **Introspection responses are cached** per role schema. An operation that only selects `__schema`, `__type` and `__typename` is answered from its encoded bytes, keyed by document, operation and variables; a reload drops them.
+- **Batched relationship loads name the foreign-key index**, because TiDB's cost model chose full scans for narrow projections.
+
+**CPU time per request** is the main measure. It is the container's cgroup CPU time over a fixed load divided by the requests served. Unlike requests per second, it hardly moves when the rest of the machine is busy. The table uses [`cpubench.py`](cpubench.py), 20 connections, with the median of 2–3 alternating rounds.
+
+| Query | Before, CPU µs | After, CPU µs | After ÷ before | Go, CPU µs | Go ÷ Rust after |
+|---|---:|---:|---:|---:|---:|
+| `posts_by_pk` | 716 | 594 | 1.21× less | 2,289 | 3.9× |
+| page of 50 with author and nested count | 4,515 | 3,813 | 1.18× less | 17,834 | 4.7× |
+| nested lists, 3 levels | 8,481 | 4,227 | 2.0× less | 30,682 | 7.3× |
+| author role, row filter on 100k rows | 3,874 | 3,695 | 1.05× less | 8,380 | 2.3× |
+| relationship filter | 2,469 | 2,390 | 1.03× less | 11,806 | 4.9× |
+| aggregate over 100k rows | 2,117 | 1,737 | 1.22× less | 4,642 | 2.7× |
+| native query and typed JSON | 5,597 | 4,700 | 1.19× less | 11,655 | 2.5× |
+| full introspection query | 3,581 | 417 | 8.6× less | 71,096 | 170× |
+
+**Throughput** comes from [`rbench.py`](rbench.py) with 50 connections and 15 s per gateway, on the same machine while it was otherwise in use.
+
+| Query | Before req/s | After req/s | Go req/s | After p99 ms | Go p99 ms |
+|---|---:|---:|---:|---:|---:|
+| `posts_by_pk` | 4,129 | 4,367 | 1,218 | 33 | 130 |
+| page of 50 with author and nested count | 566 | 764 | 233 | 154 | 504 |
+| nested lists, 3 levels | 245 | 306 | 19 | 386 | 6,272 |
+| author role, row filter on 100k rows | 54 | 52 | 50 | 1,442 | 2,497 |
+| relationship filter | 43 | 42 | 20 | 1,802 | 6,786 |
+| aggregate over 100k rows | 47 | 46 | 45 | 1,719 | 3,706 |
+| native query and typed JSON | 35 | 31 | 32 | 3,857 | 4,162 |
+| full introspection query | 594 | 4,843 | 36 | 22 | 3,634 |
+
+Queries over 100k unindexed rows run at what TiDB delivers. The gateway spends less CPU on them, but it cannot make them faster.
+
+**Trade-off.** mimalloc keeps freed memory for reuse, so a busy gateway holds about 55 MiB instead of about 25 MiB.
+
+**Tips for your deployment**
+- **Role lookups:** `jwt.role_lookup.cache_seconds` caches the user → role lookup. Without it, every request makes one extra round trip to the database: a primary-key read takes two instead of one, and the profile shows the lookup at about 9% of the gateway's CPU. Set it when a role change may take that many seconds to apply.
+- **Indexes:** index the columns your roles filter on. The row-filter and relationship-filter rows above scan 100k rows because the demo has no index on `views`, `published` or `users.name`.
+
+## Results before the optimization round (2026-12-28)
 
 **Setup**
 - Docker Desktop on Windows 11, 8 cores; TiDB v8.5.6 from `docker compose`.
@@ -53,6 +96,12 @@ done
 python bench/gateway/run.py parity    # identical answers only
 python bench/gateway/run.py 20s 50    # the load test, writes results.json
 python bench/gateway/report.py results.json
+
+# two or more builds or gateways by name: CPU per request, then throughput
+python bench/gateway/cpubench.py 8s 20 rust-bench go-bench
+python bench/gateway/rbench.py 15s 50 rust-bench go-bench
 ```
+
+Run the scripts from `bench/gateway/` itself: they import `run.py`, which mints its tokens through the container named `rust-bench`. `ONLY=pk_lookup,introspection` limits the queries, and `ROUNDS=3` sets the rounds for `cpubench.py`.
 
 Keep the machine otherwise idle while it runs. A compile or a busy TiDB changes the numbers.

@@ -1,0 +1,19 @@
+pk_lookup rust-bench: 716 us/req (1.00x) rust-final: 594 us/req (1.21x) go-bench: 2289 us/req (0.31x)
+page_50_with_relations rust-bench: 4515 us/req (1.00x) rust-final: 3813 us/req (1.18x) go-bench: 17834 us/req (0.25x)
+nested_lists_3_levels rust-bench: 8481 us/req (1.00x) rust-final: 4227 us/req (2.01x) go-bench: 30682 us/req (0.28x)
+rbac_author_rows rust-bench: 3874 us/req (1.00x) rust-final: 3695 us/req (1.05x) go-bench: 8380 us/req (0.46x)
+relationship_filter rust-bench: 2469 us/req (1.00x) rust-final: 2390 us/req (1.03x) go-bench: 11806 us/req (0.21x)
+aggregate_100k_rows rust-bench: 1432 us/req (1.00x) rust-final: 1965 us/req (0.73x) go-bench: 5430 us/req (0.26x)
+native_query_typed_json rust-bench: 5597 us/req (1.00x) rust-final: 4700 us/req (1.19x) go-bench: 11655 us/req (0.48x)
+introspection rust-bench: 6112 us/req (1.00x) rust-final: 683 us/req (8.94x) go-bench: 160418 us/req (0.04x)
+
+| Query | rust-bench CPU µs per request | rust-final CPU µs per request | go-bench CPU µs per request |
+|---|---:|---:|---:|
+| pk_lookup | 716 (1.00×) | 594 (1.21×) | 2289 (0.31×) |
+| page_50_with_relations | 4515 (1.00×) | 3813 (1.18×) | 17834 (0.25×) |
+| nested_lists_3_levels | 8481 (1.00×) | 4227 (2.01×) | 30682 (0.28×) |
+| rbac_author_rows | 3874 (1.00×) | 3695 (1.05×) | 8380 (0.46×) |
+| relationship_filter | 2469 (1.00×) | 2390 (1.03×) | 11806 (0.21×) |
+| aggregate_100k_rows | 1432 (1.00×) | 1965 (0.73×) | 5430 (0.26×) |
+| native_query_typed_json | 5597 (1.00×) | 4700 (1.19×) | 11655 (0.48×) |
+| introspection | 6112 (1.00×) | 683 (8.94×) | 160418 (0.04×) |

@@ -10,6 +10,10 @@ FROM rust:1-bookworm AS base
 WORKDIR /src
 # Passed on to cargo; e.g. 2 on a machine short of memory.
 ARG CARGO_BUILD_JOBS=default
+# Whole-program optimization (fat) makes the fastest gateway but a slow link;
+# while iterating on hooks, `--build-arg RELEASE_LTO=thin` rebuilds faster.
+ARG RELEASE_LTO=fat
+ENV CARGO_PROFILE_RELEASE_LTO=$RELEASE_LTO
 
 # The workspace with empty sources: it changes only when a Cargo.toml or
 # Cargo.lock does, so the dependencies stay cached otherwise.

@@ -11,6 +11,7 @@ use gqlgate_rbac::Identity;
 use gqlgate_schema::{CODE_RESPONSE_TOO_LARGE, CODE_TIMEOUT, ResponseTracker};
 
 use crate::depth::check_depth;
+use crate::introspection;
 use crate::{ContextExt, RoleSchema, State};
 
 /// Ends an error message when a mutation of the request has committed
@@ -67,6 +68,12 @@ pub(crate) fn query_timeout(st: &State) -> Duration {
 pub(crate) async fn run(op: Operation<'_>, ext: &ContextExt, out: &mut Vec<u8>) {
     let started = Instant::now();
     let server = &op.st.cfg.server;
+    let introspection = introspection::Key::of(&op.document, op.name, &op.variables);
+    if let Some(body) = introspection.as_ref().and_then(|k| op.role.introspection.get(k)) {
+        log(op.st, &op.id.role, op.name, started, 0);
+        return out.extend_from_slice(&body);
+    }
+    let start = out.len();
     let tracker = Arc::new(ResponseTracker::new(u64::try_from(server.max_response_rows).unwrap_or(0)));
     let context = ExecContext::builder()
         .data(op.id.clone())
@@ -88,6 +95,9 @@ pub(crate) async fn run(op: Operation<'_>, ext: &ContextExt, out: &mut Vec<u8>) 
     }
     log(op.st, &op.id.role, op.name, started, response.errors.len());
     encode(&response, server.max_response_bytes, tracker.committed(), out);
+    if let Some(key) = introspection.filter(|_| response.errors.is_empty()) {
+        op.role.introspection.put(key, &out[start..]);
+    }
 }
 
 /// The result of a request rejected before execution.

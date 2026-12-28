@@ -7,7 +7,9 @@
 //! never triggers a SUM over billions of rows. Nested (relationship)
 //! aggregates run one GROUP BY query per batch of parent rows.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use gqlgate_graphql::fast::HashMap;
 use std::sync::Arc;
 
 use gqlgate_catalog::Column;
@@ -342,7 +344,7 @@ impl AggRequest {
 
     /// The result over zero rows: counts are 0, everything else is null.
     fn empty_result(&self) -> Value {
-        self.result(&HashMap::new(), 0)
+        self.result(&HashMap::default(), 0)
     }
 
     /// Builds the value the aggregate types read; what `vals` lacks is as over
@@ -364,7 +366,7 @@ impl AggRequest {
 
     /// The result of one row of a query planned by [`AggRequest::plan`].
     fn read(&self, slots: &[Slot], row: impl IntoIterator<Item = Value>) -> Result<Value, String> {
-        let mut vals = HashMap::with_capacity(slots.len());
+        let mut vals = HashMap::with_capacity_and_hasher(slots.len(), Default::default());
         let mut count = 0;
         for (slot, v) in slots.iter().zip(row) {
             match slot {

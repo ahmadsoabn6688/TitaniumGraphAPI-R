@@ -10,6 +10,9 @@ repository.workspace = true
 gqlgate.workspace = true
 gqlgate-hooks.workspace = true
 tokio.workspace = true
+# The allocator: the gateway allocates per row and field, where mimalloc is
+# markedly faster than glibc's malloc under many threads.
+mimalloc = "3.7"
 
 [[bin]]
 name = "gqlgate"

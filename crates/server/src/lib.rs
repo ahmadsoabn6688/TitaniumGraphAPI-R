@@ -10,6 +10,7 @@
 mod auth;
 mod depth;
 mod http;
+mod introspection;
 mod mux;
 mod request;
 mod respond;
@@ -56,6 +57,8 @@ pub struct RoleSchema {
     pub schema: Schema,
     /// Belongs to this schema: validation depends on it.
     pub documents: DocumentCache,
+    /// Encoded introspection responses of this schema.
+    pub(crate) introspection: introspection::ResponseCache,
     /// Subscription root field to its polling interval.
     pub poll_intervals: BTreeMap<Arc<str>, Duration>,
 }
@@ -66,7 +69,8 @@ impl State {
         let roles = built.schemas.into_iter().map(|(role, schema)| {
             let poll_intervals = intervals.remove(&role).unwrap_or_default();
             let documents = DocumentCache::new(CACHED_DOCUMENTS, CACHED_DOCUMENT_BYTES);
-            (role, RoleSchema { schema, documents, poll_intervals })
+            let introspection = Default::default();
+            (role, RoleSchema { schema, documents, introspection, poll_intervals })
         });
         Self { cfg, roles: roles.collect(), verifier }
     }

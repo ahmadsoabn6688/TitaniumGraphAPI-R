@@ -8,6 +8,7 @@
 pub mod ast;
 pub mod error;
 pub mod exec;
+pub mod fast;
 pub mod gofmt;
 pub mod types;
 pub mod value;
