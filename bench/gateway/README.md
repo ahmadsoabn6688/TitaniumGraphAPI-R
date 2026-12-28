@@ -9,7 +9,7 @@ Runs the Rust gateway and the Go gateway it replaces side by side. Both use the 
 - Each gateway: 2 CPUs, 512 MiB, the demo `gqlgate.yaml` with `debug`, `graphiql` and `hot_reload` off.
 - Data: the demo schema plus [`scale.sql`](scale.sql), which loads 1,005 users, 100,005 posts and 300,005 comments.
 - Load: 50 concurrent connections, a 5 s warm-up, then 20 s per gateway.
-- Rust is commit `607f28c`. Go is `TitaniumGraphAPI` at `f796081`.
+- Rust is commit `b771cd1`. Go is `TitaniumGraphAPI` at `f796081`.
 
 | Query | Rust req/s | Go req/s | Rust ÷ Go | Rust p50 ms | Go p50 ms | Rust p99 ms | Go p99 ms | Rust peak MiB | Go peak MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
