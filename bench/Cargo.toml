@@ -1,0 +1,38 @@
+[package]
+name = "gqlgate-bench"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+description = "Speed and conformance of GQL Gate's GraphQL engine and YAML reader against standard crates"
+
+[dependencies]
+gqlgate-graphql = { path = "../crates/graphql" }
+gqlgate-config = { path = "../crates/config", features = ["bench-internals"] }
+
+apollo-parser = "=0.8.8"
+apollo-compiler = "=1.34.0"
+async-graphql-parser = "=7.2.1"
+
+serde-saphyr = "=3.2.0"
+saphyr = "=0.5.0"
+yaml-rust2 = "=0.13.2"
+serde = "1"
+serde_json = "1"
+
+[dev-dependencies]
+criterion = "=0.8.2"
+
+[[bench]]
+name = "graphql"
+harness = false
+
+[[bench]]
+name = "yaml"
+harness = false
+
+[profile.bench]
+# The gateway's release profile, so the numbers are what it ships with.
+opt-level = 3
+lto = "thin"
+codegen-units = 4

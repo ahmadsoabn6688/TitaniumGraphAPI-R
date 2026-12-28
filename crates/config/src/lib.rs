@@ -23,6 +23,12 @@ mod subscriptions;
 mod tables;
 mod yaml;
 
+/// The YAML reader on its own, for the benchmarks in `bench/` only (opt-in
+/// feature `bench-internals`); see `yaml/bench.rs`.
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub use yaml::bench as bench_internals;
+
 #[cfg(test)]
 mod parity_tests;
 #[cfg(test)]
