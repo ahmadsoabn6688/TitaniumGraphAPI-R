@@ -135,15 +135,17 @@ async fn connections_page_and_count() {
         check(&g, "{ posts_connection(where: {score: {_gt: 4}}) { total_count } }", r#"{"posts_connection": {"total_count": 3}}"#).await;
         assert_eq!(executions(&log.take(), "order by `id` limit"), 0);
         assert_eq!(error(&g, r#"{ posts_connection(after: "x") { total_count } }"#).await, "invalid cursor");
-        // As in the Go version: there is no null literal, and a null
-        // comparison value from a variable leaves the comparison out, so the
-        // filter matches every row the role may read.
+        // A null comparison value, from a variable (there is no null
+        // literal), is an error, not a comparison left out (Go matched every
+        // row). A variable that was not sent leaves the comparison out.
         assert!(error(&g, "{ posts_connection(where: {id: {_eq: null}}) { total_count } }").await.contains("Unexpected Name \"null\""));
-        let all = json(r#"{"posts_connection": {"total_count": 6}}"#);
+        let null_eq = "id._eq: null is not a valid comparison value, use _is_null";
         let q = "query($w: posts_bool_exp) { posts_connection(where: $w) { total_count } }";
-        assert_eq!(json(&g.data_with("r", q, r#"{"w": {"id": {"_eq": null}}}"#).await), all);
+        assert_eq!(messages(&g.run_with("r", "{}", q, r#"{"w": {"id": {"_eq": null}}}"#).await), null_eq);
         let q = "query($v: BigInt) { posts_connection(where: {id: {_eq: $v}}) { total_count } }";
-        assert_eq!(json(&g.data_with("r", q, r#"{"v": null}"#).await), all);
+        assert_eq!(messages(&g.run_with("r", "{}", q, r#"{"v": null}"#).await), null_eq);
+        let all = json(r#"{"posts_connection": {"total_count": 6}}"#);
+        assert_eq!(json(&g.data_with("r", q, "{}").await), all);
         assert_eq!(error(&g, "{ posts_connection(first: -1) { nodes { id } } }").await, "first must be >= 0");
 
         // A cursor only fits the filter it came from.

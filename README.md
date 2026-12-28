@@ -1675,6 +1675,29 @@ Performance on large tables: only `_starts_with` (on any collation) and
 framework) can use an index range; leading-wildcard operators, `LOWER(col)` and
 regexes scan. Restrict them per role with the filter surface below.
 
+### Null values and variables
+
+GraphQL tells a variable **sent as `null`** apart from one **not sent at all**,
+and so does the gateway:
+
+| In an input object (`where`, `_set`, `object(s)`, `args`) | Variable not sent | Variable sent as `null` |
+|---|---|---|
+| a comparison, e.g. `{id: {_eq: $v}}` | left out of the filter | error `id._eq: null is not a valid comparison value, use _is_null` |
+| a filter field, e.g. `{id: $c}`, `{author: $r}`, `{_not: $n}`, `{_and: $l}` | left out | error `id: null is not a valid filter; leave the field out instead` |
+| an `_in` / `_nin` item | | refused by validation (`Expected "BigInt!", found null`) |
+| `_set: {body: $v}` | the column is not updated | the column is set to `NULL` |
+| `object: {body: $v}` (insert) | the column default | `NULL` (a `NOT NULL` column: `not_null_violation`) |
+| a native query argument | `NULL` | `NULL` |
+| a field with a default | the default | `null`, not the default |
+
+A null in a filter is refused because leaving it out would **widen** the
+filter: `delete_posts(where: {id: {_eq: $id}})` with `$id = null` would
+otherwise match, and delete, every row the role can reach. To match NULLs, use
+`_is_null: true`. A whole `where: $w` sent as `null` means "no filter", as
+leaving it out does; `delete_<t>` and `update_<t>` take a non-null `where`,
+so validation refuses that one. There is no `null` *literal* in queries (as in
+the Go version): nulls come from variables.
+
 ### Custom operators
 
 `schema_gen.custom_operators` adds operators to the comparison types of the
@@ -2476,6 +2499,32 @@ reason).
 The config file, the generated schema, the permissions, the error codes and the
 cursors are meant to be the same, so that a gateway can be replaced without
 changing its clients. These things differ on purpose.
+
+**Corrections** (behaviour that changes on purpose: the Go version was wrong)
+
+- **A null in a filter no longer matches every row.** The Go version dropped
+  input-object fields whose variable was `null`, so `{id: {_eq: $id}}` with
+  `$id = null` lost its comparison: queries returned every row, and
+  `update_<t>` / `delete_<t>` changed or deleted every row the role could
+  reach. Measured on the demo data, one such update rewrote all 100,005 posts.
+  Now each of these is an error that names the field and changes nothing:
+  - a `null` comparison value: `_eq _neq _gt _gte _lt _lte`, the string
+    operators, JSON `_contains` and custom operators;
+  - a `null` filter field: a column, a relationship, `_and`, `_or`, `_not`;
+  - the same inside a variable that holds the whole `where`, in relationship
+    filters, nested aggregates, subscriptions and mutations.
+- **A column can be set to NULL.** `_set: {body: $v}` with `$v = null` sets
+  `NULL`. The Go version dropped the column and, with nothing left, refused
+  the `_set`. An insert with a `null` field now inserts `NULL` instead of the
+  column default.
+- **"Not sent" and "sent as null" differ, as GraphQL specifies.** A variable
+  that is not sent leaves its input field out, so the field's default
+  applies. A variable sent as `null` is `null` and does not take the
+  default. The Go version treated both as "not sent". Sending `null` for a
+  non-null variable now says `Variable "$v" of non-null type "Int!" must not
+  be null.` instead of `... was not provided.`
+
+See [Null values and variables](#null-values-and-variables).
 
 **Improvements**
 

@@ -33,8 +33,13 @@ impl From<ast::Loc> for Location {
 }
 
 /// Coerces the request's variables to the types the operation declares.
-/// Every declared variable is present in the result (null when it was not
-/// supplied and has no default). Fails on the first invalid one.
+/// Fails on the first invalid one.
+///
+/// A variable sent as null is present as null; one not sent at all (and
+/// without a default) is absent. The difference matters inside input objects:
+/// an absent variable leaves the field out, a null one sets it to null (see
+/// [`value_from_ast`]). graphql-go dropped both, so `{id: {_eq: $v}}` with
+/// `$v = null` matched every row.
 pub fn get_variable_values(
     schema: &Schema,
     definitions: &[ast::VariableDefinition],
@@ -43,13 +48,19 @@ pub fn get_variable_values(
     let mut values = Map::new();
     for def in definitions {
         let name = &def.variable.value;
-        let v = get_variable_value(schema, def, inputs.get(name).unwrap_or(&Value::Null))?;
-        values.insert(name.clone(), v);
+        if let Some(v) = get_variable_value(schema, def, inputs.get(name))? {
+            values.insert(name.clone(), v);
+        }
     }
     Ok(values)
 }
 
-fn get_variable_value(schema: &Schema, def: &ast::VariableDefinition, input: &Value) -> Result<Value, GqlError> {
+fn get_variable_value(
+    schema: &Schema,
+    def: &ast::VariableDefinition,
+    sent: Option<&Value>,
+) -> Result<Option<Value>, GqlError> {
+    let input = sent.unwrap_or(&Value::Null);
     let name = &def.variable.value;
     let fail = |message: String| Err(GqlError::at(message, vec![def.loc.into()]));
     let Some(ty) = type_from_ast(schema, &def.ty).filter(|t| schema.is_input_type(t)) else {
@@ -60,15 +71,17 @@ fn get_variable_value(schema: &Schema, def: &ast::VariableDefinition, input: &Va
     };
     let (valid, messages) = is_valid_input_value(schema, input, &ty);
     if valid {
-        if is_nullish(input)
-            && let Some(default) = &def.default_value
-        {
-            return Ok(value_from_ast(schema, Some(default), &ty, None));
-        }
-        return Ok(coerce_value(schema, &ty, input));
+        return Ok(match (sent, &def.default_value) {
+            (None, Some(default)) => Some(value_from_ast(schema, Some(default), &ty, None)),
+            (None, None) => None,
+            (Some(_), _) => Some(coerce_value(schema, &ty, input)),
+        });
+    }
+    if sent.is_none() {
+        return fail(format!("Variable \"${name}\" of required type \"{}\" was not provided.", print_type(&def.ty)));
     }
     if is_nullish(input) {
-        return fail(format!("Variable \"${name}\" of required type \"{}\" was not provided.", print_type(&def.ty)));
+        return fail(format!("Variable \"${name}\" of non-null type \"{}\" must not be null.", print_type(&def.ty)));
     }
     let mut message = format!("Variable \"${name}\" got invalid value {}.", html_escape(&to_json_string(input)));
     for m in messages {
@@ -122,8 +135,13 @@ pub fn coerce_value(schema: &Schema, ty: &TypeRef, value: &Value) -> Value {
             Some(TypeDef::InputObject(def)) => {
                 let mut obj = Map::new();
                 for (name, field) in &def.fields {
-                    let v = some(Some(coerce_value(schema, &field.ty, value.key(name))));
-                    if let Some(v) = v.or_else(|| some(field.default_value.clone())) {
+                    // A field sent as null stays null; one not sent gets its
+                    // default, if any.
+                    let v = match value.as_map().and_then(|m| m.get(name)) {
+                        Some(v) => Some(coerce_value(schema, &field.ty, v)),
+                        None => some(field.default_value.clone()),
+                    };
+                    if let Some(v) = v {
                         obj.insert(name.clone(), v);
                     }
                 }
@@ -164,12 +182,21 @@ pub fn value_from_ast(schema: &Schema, node: Option<&ValueNode>, ty: &TypeRef, v
                 };
                 let mut obj = Map::new();
                 for (name, field) in &def.fields {
-                    // A field given as a null variable does not get its default.
+                    // A field given as a variable that was not sent is left
+                    // out (or defaulted); one sent as null is null, so that a
+                    // null comparison or value reaches the resolver instead of
+                    // vanishing from the filter.
                     let v = match fields.iter().rev().find(|f| f.name.value == *name) {
-                        Some(f) => Some(value_from_ast(schema, Some(&f.value), &field.ty, variables)),
-                        None => field.default_value.clone(),
+                        Some(f) => match &f.value.kind {
+                            ValueKind::Variable(var) => match variables.and_then(|v| v.get(&var.value)) {
+                                Some(v) => Some(v.clone()),
+                                None => some(field.default_value.clone()),
+                            },
+                            _ => Some(value_from_ast(schema, Some(&f.value), &field.ty, variables)),
+                        },
+                        None => some(field.default_value.clone()),
                     };
-                    if let Some(v) = some(v) {
+                    if let Some(v) = v {
                         obj.insert(name.clone(), v);
                     }
                 }

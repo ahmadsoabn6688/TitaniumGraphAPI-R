@@ -167,6 +167,30 @@ async fn self_references_get_an_alias_per_level() {
     );
 }
 
+#[tokio::test]
+async fn nulls_are_refused_not_dropped() {
+    // A null in a filter can only come from a variable. Dropping it (as the Go
+    // version did) widens the filter, to every row for an update or delete.
+    let g = build(&role("")).await;
+    for (expr, message) in [
+        (r#"{"id": null}"#, "id: null is not a valid filter; leave the field out instead"),
+        (r#"{"_and": null}"#, "_and: null is not a valid filter; leave the field out instead"),
+        (r#"{"_not": null}"#, "_not: null is not a valid filter; leave the field out instead"),
+        (r#"{"author": null}"#, "author: null is not a valid filter; leave the field out instead"),
+        (r#"{"_or": [null]}"#, "_or entries must be objects"),
+        (r#"{"author": {"id": null}}"#, "id: null is not a valid filter; leave the field out instead"),
+        (r#"{"id": {"_eq": null}}"#, "id._eq: null is not a valid comparison value, use _is_null"),
+        (r#"{"id": {"_gt": null}}"#, "id._gt: null is not a valid comparison value, use _is_null"),
+        (r#"{"title": {"_ilike": null}}"#, "title._ilike: null is not a valid comparison value, use _is_null"),
+        (r#"{"id": {"_in": [1, null]}}"#, "id._in: null is not a valid list item, use _is_null"),
+        (r#"{"id": {"_nin": [null]}}"#, "id._nin: null is not a valid list item, use _is_null"),
+        (r#"{"id": {"_in": null}}"#, "id._in expects a list"),
+        (r#"{"id": {"_is_null": null}}"#, "id._is_null expects a boolean"),
+    ] {
+        assert_eq!(refused(&g, "posts", expr), message, "{expr}");
+    }
+}
+
 /// The logical operators and every generic operator, in one table.
 #[tokio::test]
 async fn predicates_compile_to_parameterized_sql() {
@@ -174,7 +198,7 @@ async fn predicates_compile_to_parameterized_sql() {
     let int = Value::Int;
     for (expr, sql, args) in [
         ("{}", "1=1", vec![]),
-        (r#"{"id": null, "_and": [], "_or": []}"#, "1=1", vec![]),
+        (r#"{"_and": [], "_or": []}"#, "1=1", vec![]),
         (r#"{"id": {}}"#, "1=1", vec![]),
         (r#"{"_and": [{}, {"id": {"_gt": 1}}]}"#, "((1=1) AND (`id` > ?))", vec![int(1)]),
         (

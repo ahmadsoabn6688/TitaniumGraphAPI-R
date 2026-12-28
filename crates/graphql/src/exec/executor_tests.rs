@@ -153,7 +153,7 @@ async fn resolvers_see_source_args_context_and_info() {
     assert_eq!(
         body(&r),
         concat!(
-            r#"{"data":{"root":"map[]","t":{"x":["info T [String!] 2 query map[v:3 w:<nil>] 1 Schema("#,
+            r#"{"data":{"root":"map[]","t":{"x":["info T [String!] 2 query map[v:3] 1 Schema("#,
             r#"13 types)","src","acme","0"]},"args":"map[numArg:3 stringArg:s]"}}"#
         )
     );

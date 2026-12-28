@@ -523,8 +523,11 @@ impl WhereCompiler<'_> {
     fn level(&mut self, scope: Scope<'_>, expr: &Map) -> Result<(), FieldError> {
         let start = self.out.sql.len();
         for (key, val) in expr {
+            // A null here can only come from a variable sent as null. Leaving
+            // the field out would widen the filter (to every row, for a
+            // delete), so it is an error, as is null on any operator below.
             if val.is_null() {
-                continue;
+                return Err(format!("{key}: null is not a valid filter; leave the field out instead").into());
             }
             match &**key {
                 "_and" | "_or" => {
@@ -716,6 +719,11 @@ impl RoleView {
                     return Ok(());
                 }
                 for item in items.iter() {
+                    // NOT IN (.., NULL) would match no row at all, IN (.., NULL)
+                    // never on the NULL.
+                    if item.is_null() {
+                        return Err(format!("{}.{op}: null is not a valid list item, use _is_null", col.name).into());
+                    }
                     out.args.push(bind_value(col, item)?);
                 }
                 let not = if op == "_nin" { "NOT " } else { "" };
@@ -730,6 +738,9 @@ impl RoleView {
             }
             // Does the JSON document contain the value?
             ("_contains", "JSON") => {
+                if val.is_null() {
+                    return Err(null_comparison(col, op));
+                }
                 out.args.push(bind_value(col, val)?);
                 let _ = write!(out.sql, "JSON_CONTAINS({col_ref}, ?)");
             }

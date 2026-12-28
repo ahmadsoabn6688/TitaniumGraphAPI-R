@@ -62,7 +62,7 @@ fn variable(ty: &str, json: &str) -> String {
     let doc = doc(&format!("query q($v: {ty}) {{ nullable }}"));
     let Definition::Operation(op) = &doc.definitions[0] else { panic!() };
     match get_variable_values(&s, &op.variable_definitions, &vars(json)) {
-        Ok(m) => to_json_string(&m["v"]),
+        Ok(m) => m.get("v").map_or_else(|| "<not sent>".to_owned(), to_json_string),
         Err(e) => {
             assert_eq!(e.locations, [Location { line: 1, column: 9 }]);
             assert!(e.path.is_none());
@@ -84,7 +84,8 @@ fn coerces_objects() {
         ("TestInputObject", r#"{"v":{"a":"foo","b":"bar","c":"baz"}}"#, r#"{"a":"foo","b":["bar"],"c":"baz"}"#),
         ("TestInputObject", r#"{"v":{"c":"foo","d":"SerializedValue"}}"#, r#"{"c":"foo","d":"DeserializedValue"}"#),
         ("Defaults", r#"{"v":{}}"#, r#"{"x":7}"#),
-        ("Defaults", r#"{"v":{"x":null,"y":2}}"#, r#"{"x":7,"y":2}"#),
+        // Sent as null: null, not the default.
+        ("Defaults", r#"{"v":{"x":null,"y":2}}"#, r#"{"x":null,"y":2}"#),
         ("TestInputObject = {a: \"foo\", b: [\"bar\"], c: \"baz\"}", "{}", r#"{"a":"foo","b":["bar"],"c":"baz"}"#),
         (
             "TestInputObject",
@@ -128,12 +129,14 @@ fn coerces_objects() {
 #[test]
 fn coerces_scalars_and_nulls() {
     check(&[
-        ("String", "{}", "null"),
+        // Not sent and sent as null are different (graphql-go made both null).
+        ("String", "{}", "<not sent>"),
         ("String", r#"{"v":null}"#, "null"),
         ("String", r#"{"v":"a"}"#, "\"a\""),
-        ("String = \"d\"", r#"{"v":null}"#, "\"d\""),
+        ("String = \"d\"", "{}", "\"d\""),
+        ("String = \"d\"", r#"{"v":null}"#, "null"),
         ("String!", "{}", "Variable \"$v\" of required type \"String!\" was not provided."),
-        ("String!", r#"{"v":null}"#, "Variable \"$v\" of required type \"String!\" was not provided."),
+        ("String!", r#"{"v":null}"#, "Variable \"$v\" of non-null type \"String!\" must not be null."),
         // Integers and whole floats are interchangeable.
         ("Int", r#"{"v":5}"#, "5"),
         ("Int", r#"{"v":5.0}"#, "5"),
@@ -174,7 +177,7 @@ fn coerces_lists() {
         ("[String]!", r#"{"v":["A",null,"B"]}"#, r#"["A",null,"B"]"#),
         ("[[Int]]", r#"{"v":[1,[2]]}"#, "[[1],[2]]"),
         ("[String]!", "{}", "Variable \"$v\" of required type \"[String]!\" was not provided."),
-        ("[String!]!", r#"{"v":null}"#, "Variable \"$v\" of required type \"[String!]!\" was not provided."),
+        ("[String!]!", r#"{"v":null}"#, "Variable \"$v\" of non-null type \"[String!]!\" must not be null."),
         (
             "[String!]",
             r#"{"v":["A",null,"B"]}"#,
@@ -230,8 +233,8 @@ async fn arguments_from_literals_and_variables() {
         ("color(input: GREEN)", Some("1")),
         ("color(input: \"GREEN\")", None),
         ("defaults(input: {})", Some(r#"{"x":7}"#)),
-        // Given, if only as a null variable: no default.
-        ("defaults(input: {x: $null, y: 1})", Some(r#"{"y":1}"#)),
+        // A variable that was not sent leaves the field to its default.
+        ("defaults(input: {x: $null, y: 1})", Some(r#"{"x":7,"y":1}"#)),
     ] {
         let q = format!("query q($null: String, $set: String = \"x\") {{ f: {field} }}");
         let r = run(&s, &q).await;
