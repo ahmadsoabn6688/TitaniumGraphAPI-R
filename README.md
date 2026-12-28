@@ -2133,6 +2133,14 @@ async fn word_count(ctx: ExecContext, args: Arc<Map>) -> FieldResult {
 }
 ```
 
+What a resolver gets, and the type definitions it can bring along, follow
+graphql-go: `p.info.path()` is the response path of the field (graphql-go's
+`ResolveInfo.Path`), an interface or union without `resolve_type` asks each
+possible object's `is_type_of` (graphql-go's `IsTypeOf`), and two different
+types with one name fail the build. `Registry::mutation_hooks()`,
+`custom_fields()`, `object_fields()` and `registered_role_resolver()` list what
+the files registered (graphql-go's `register.Registered`).
+
 Mutation hooks are then referenced by name in `gqlgate.yaml`; custom fields are
 mounted automatically:
 
@@ -2581,6 +2589,9 @@ See [Null values and variables](#null-values-and-variables).
   rejected.
 - **WebSocket**: operations are cancelled as soon as the socket starts closing,
   and text that is not UTF-8 closes the socket with 1007.
+- **A request that contains SDL** (`type X { … }` and the like) is refused
+  with `GraphQL cannot execute a request containing a …` also when that SDL
+  uses an unknown directive; the Go version named the directive instead.
 - **Message texts** that quote the Go database driver or Go type names differ in
   a few places. Match on `extensions.code`, not on texts.
 

@@ -108,9 +108,18 @@ pub struct ResolveInfo<'a> {
     pub document: &'a Arc<ast::Document>,
     pub variables: &'a Arc<Map>,
     pub schema: &'a Schema,
+    /// Builds the response path on demand; see [`ResolveInfo::path`].
+    pub(crate) path: &'a (dyn Fn() -> Vec<crate::PathSegment> + Sync),
 }
 
 impl ResolveInfo<'_> {
+    /// Where in the response this field's value goes, e.g. `posts_connection`,
+    /// `nodes`, `3`, `author` (graphql-go's `ResolveInfo.Path`). Built when
+    /// asked for, so resolvers that never look pay nothing.
+    pub fn path(&self) -> Vec<crate::PathSegment> {
+        (self.path)()
+    }
+
     pub fn fragment(&self, name: &str) -> Option<&Arc<ast::FragmentDefinition>> {
         self.document.definitions.iter().find_map(|d| match d {
             ast::Definition::Fragment(f) if &*f.name.value == name => Some(f),

@@ -138,6 +138,7 @@ fn object(name: &str, description: &str, fields: Vec<(&str, FieldDef)>) -> TypeD
         description: Some(description.into()),
         interfaces: Vec::new(),
         fields: fields.into_iter().map(|(n, f)| (n.into(), f)).collect(),
+        is_type_of: None,
     })
 }
 

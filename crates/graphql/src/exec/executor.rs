@@ -546,7 +546,7 @@ impl<'s> Executor<'s> {
                 Completed::Done
             }
             Resolve::Key(key) => self.complete(&at, source.key(key)),
-            Resolve::Call(resolver) => match self.call(resolver, plan, f, source) {
+            Resolve::Call(resolver) => match self.call(resolver, plan, f, source, id, index) {
                 Resolved::Ready(Ok(v)) => self.complete(&at, &v),
                 Resolved::Ready(Err(e)) => self.fail(&at, e),
                 Resolved::Deferred(future) => {
@@ -595,7 +595,17 @@ impl<'s> Executor<'s> {
         }
     }
 
-    fn call(&self, f: &super::ResolveFn, plan: &Plan<'s>, field: &FieldPlan<'s>, source: &Value) -> Resolved {
+    fn call(
+        &self,
+        f: &super::ResolveFn,
+        plan: &Plan<'s>,
+        field: &FieldPlan<'s>,
+        source: &Value,
+        id: u32,
+        index: u32,
+    ) -> Resolved {
+        let (containers, plans) = (&self.containers, &self.plans);
+        let path = || path_of(containers, plans, id, index);
         let params = ResolveParams {
             source,
             args: &field.args,
@@ -609,6 +619,7 @@ impl<'s> Executor<'s> {
                 document: self.document,
                 variables: &self.variables,
                 schema: self.schema,
+                path: &path,
             },
         };
         match catch_unwind(AssertUnwindSafe(|| f(params))) {
@@ -687,7 +698,19 @@ impl<'s> Executor<'s> {
                 Ok(o) => o,
                 Err(panic) => return self.panicked(at, &*panic),
             },
-            None => None,
+            // Without resolve_type, the first possible type whose is_type_of
+            // accepts the value (graphql-go's default type resolver).
+            None => {
+                let accepts = |o: &ObjectDef| o.is_type_of.is_some_and(|f| f(value));
+                match catch_unwind(AssertUnwindSafe(|| {
+                    let schema = self.schema;
+                    let fits = |n: &&Arc<str>| matches!(schema.get_type(n), Some(TypeDef::Object(o)) if accepts(o));
+                    schema.possible_types(named.name()).iter().find(fits).cloned()
+                })) {
+                    Ok(o) => o,
+                    Err(panic) => return self.panicked(at, &*panic),
+                }
+            }
         };
         let name = named.name();
         let Some(object) = object else {
@@ -841,18 +864,8 @@ impl<'s> Executor<'s> {
         }
     }
 
-    fn path(&self, mut id: u32, mut index: u32) -> Vec<PathSegment> {
-        let mut path = Vec::new();
-        while id != NO_PARENT {
-            let c = &self.containers[id as usize];
-            path.push(match c.kind {
-                Kind::Object { plan } => PathSegment::Key(self.plans[plan as usize].fields[index as usize].key.clone()),
-                Kind::List { .. } => PathSegment::Index(index as usize),
-            });
-            (id, index) = (c.parent, c.index);
-        }
-        path.reverse();
-        path
+    fn path(&self, id: u32, index: u32) -> Vec<PathSegment> {
+        path_of(&self.containers, &self.plans, id, index)
     }
 
     /// The names of the parent type and the field a position belongs to.
@@ -1046,3 +1059,18 @@ fn panicked(field: &str, panic: &(dyn Any + Send)) -> FieldError {
 #[cfg(test)]
 #[path = "executor_tests.rs"]
 mod tests;
+
+/// The response path of a slot: its keys and list indexes from the root.
+fn path_of(containers: &[Container], plans: &[Arc<Plan<'_>>], mut id: u32, mut index: u32) -> Vec<PathSegment> {
+    let mut path = Vec::new();
+    while id != NO_PARENT {
+        let c = &containers[id as usize];
+        path.push(match c.kind {
+            Kind::Object { plan } => PathSegment::Key(plans[plan as usize].fields[index as usize].key.clone()),
+            Kind::List { .. } => PathSegment::Index(index as usize),
+        });
+        (id, index) = (c.parent, c.index);
+    }
+    path.reverse();
+    path
+}

@@ -1058,3 +1058,71 @@ async fn data_can_be_taken_or_cleared() {
     r.errors.push(GqlError::new("too large"));
     assert_eq!(body(&r), r#"{"data":null,"errors":[{"message":"too large","locations":[]}]}"#);
 }
+
+/// Without resolve_type, each possible object's is_type_of decides
+/// (graphql-go's default type resolver); none matching is the usual error.
+#[tokio::test]
+async fn abstract_types_fall_back_to_is_type_of() {
+    let with_check = |t: TypeDef, check: crate::types::IsTypeOfFn| match t {
+        TypeDef::Object(o) => TypeDef::Object(ObjectDef { is_type_of: Some(check), ..o }),
+        t => t,
+    };
+    let s = schema(vec![
+        object(
+            "Query",
+            vec![
+                (
+                    "pets",
+                    field("[Pet]", |_| {
+                        Resolved::ok(json(r#"[{"name":"Odie","barks":true},{"name":"Tom","meows":true}]"#))
+                    }),
+                ),
+                ("odd", field("Pet", |_| Resolved::ok(json(r#"{"name":"Nemo"}"#)))),
+            ],
+        ),
+        TypeDef::Union(UnionDef {
+            name: "Pet".into(),
+            description: None,
+            types: vec!["Dog".into(), "Cat".into()],
+            resolve_type: None,
+        }),
+        with_check(object("Dog", vec![("name", plain("String"))]), |v| v.key("barks").as_bool() == Some(true)),
+        with_check(object("Cat", vec![("name", plain("String"))]), |v| v.key("meows").as_bool() == Some(true)),
+    ]);
+    let r = run(&s, "{ pets { __typename ... on Dog { name } ... on Cat { name } } }").await;
+    assert_eq!(body(&r), r#"{"data":{"pets":[{"__typename":"Dog","name":"Odie"},{"__typename":"Cat","name":"Tom"}]}}"#);
+    let r = run(&s, "{ odd { __typename } }").await;
+    assert_eq!(
+        errors(&r),
+        ["Abstract type Pet must resolve to an Object type at runtime for field Query.odd with value \
+          \"map[name:Nemo]\", received \"<nil>\". @1:3/odd"]
+    );
+}
+
+/// A resolver can ask where its value goes (graphql-go's ResolveInfo.Path).
+#[tokio::test]
+async fn resolvers_see_their_path() {
+    let path = || {
+        field("String", |p| {
+            let parts: Vec<String> = p
+                .info
+                .path()
+                .iter()
+                .map(|s| match s {
+                    crate::PathSegment::Key(k) => k.to_string(),
+                    crate::PathSegment::Index(i) => i.to_string(),
+                })
+                .collect();
+            Resolved::ok(parts.join("."))
+        })
+    };
+    let s = schema(vec![
+        object("Query", vec![("items", field("[Item]", |_| Resolved::ok(json("[{},{}]")))), ("here", path())]),
+        object("Item", vec![("at", path())]),
+    ]);
+    let r = run(&s, "{ here items { at } x: items { y: at } }").await;
+    assert_eq!(
+        body(&r),
+        r#"{"data":{"here":"here","items":[{"at":"items.0.at"},{"at":"items.1.at"}],"x":[{"y":"x.0.y"},{"y":"x.1.y"}]}}"#
+    );
+}

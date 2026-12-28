@@ -112,7 +112,13 @@ pub struct ObjectDef {
     /// Names of the implemented interfaces.
     pub interfaces: Vec<Arc<str>>,
     pub fields: Fields,
+    /// Whether a value of an interface or union is of this type; asked when
+    /// the abstract type has no `resolve_type` (graphql-go's `IsTypeOf`).
+    pub is_type_of: Option<IsTypeOfFn>,
 }
+
+/// See [`ObjectDef::is_type_of`].
+pub type IsTypeOfFn = fn(&Value) -> bool;
 
 #[derive(Clone, Debug)]
 pub struct FieldDef {

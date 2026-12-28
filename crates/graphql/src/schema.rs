@@ -466,10 +466,10 @@ fn check_type(defs: &HashMap<Arc<str>, TypeDef>, t: &TypeDef, refer: &mut dyn Fn
                 return Err(format!("Must provide Array of types for Union {}.", u.name));
             }
             for m in &u.types {
-                if !matches!(defs.get(m), Some(TypeDef::Object(_))) {
+                let Some(TypeDef::Object(member)) = defs.get(m) else {
                     return Err(format!("{} may only contain Object types, it cannot contain: {m}.", u.name));
-                }
-                if u.resolve_type.is_none() {
+                };
+                if u.resolve_type.is_none() && member.is_type_of.is_none() {
                     return Err(format!(
                         "Union Type {} does not provide a \"resolveType\" function and possible Type {m} does not \
                          provide a \"isTypeOf\" function. There is no way to resolve this possible type during \

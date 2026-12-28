@@ -72,6 +72,7 @@ fn response_type(rv: &RoleView, ti: &TableInfo, def: &mut SchemaDef) -> TypeRef 
             description: Some(format!("Result of a bulk mutation on {}.", ti.table.name)),
             interfaces: vec![MUTATION_RESPONSE.into()],
             fields,
+            is_type_of: None,
         }));
     }
     TypeRef::Named(name.clone()).non_null()

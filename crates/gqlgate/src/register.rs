@@ -73,6 +73,26 @@ impl Registry {
         assert!(self.role_resolver.is_none(), "gqlgate/register: role resolver registered twice");
         self.role_resolver = Some(resolver);
     }
+
+    // What has been registered, for tools that list it (graphql-go's
+    // register.Registered and RegisteredObjectFields).
+
+    /// The named lifecycle hooks, by name.
+    pub fn mutation_hooks(&self) -> &BTreeMap<String, Arc<dyn MutationHook>> {
+        &self.hooks
+    }
+    /// The custom root fields, in registration order.
+    pub fn custom_fields(&self) -> &[CustomField] {
+        &self.fields
+    }
+    /// The computed fields on table types, in registration order.
+    pub fn object_fields(&self) -> &[ObjectField] {
+        &self.object_fields
+    }
+    /// The custom role resolver, if one is registered.
+    pub fn registered_role_resolver(&self) -> Option<&Arc<dyn RoleResolver>> {
+        self.role_resolver.as_ref()
+    }
 }
 
 impl fmt::Debug for Registry {
@@ -114,5 +134,15 @@ mod tests {
         copy.hooks.clear();
         copy.mutation_hook("b", noop());
         assert_eq!(r.hooks.keys().collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn registrations_can_be_listed() {
+        let mut r = Registry::default();
+        assert!(r.mutation_hooks().is_empty() && r.custom_fields().is_empty() && r.object_fields().is_empty());
+        assert!(r.registered_role_resolver().is_none());
+        r.mutation_hook("audit", noop());
+        r.mutation_hook("notify", noop());
+        assert_eq!(r.mutation_hooks().keys().collect::<Vec<_>>(), ["audit", "notify"]);
     }
 }
