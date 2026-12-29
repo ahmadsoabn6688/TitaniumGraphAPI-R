@@ -2356,6 +2356,12 @@ parsed queries kept per role):
   RELEASE_LTO=thin` for faster builds while iterating on hooks);
 - introspection answered from encoded responses kept per role schema.
 
+It costs some space. The gateway binary is 14.9 MB against Go's 13.4 MB, and
+the image is 70.7 MB on distroless glibc against Go's 48.4 MB on Alpine. An
+idle gateway holds about 13.5 MiB against Go's 5 MiB, because mimalloc keeps
+memory for reuse. Under load the two are close: 18 to 53 MiB for Rust against
+12 to 65 MiB for Go. Both are ready about 0.7 s after start.
+
 Two settings matter most on your side: `jwt.role_lookup.cache_seconds`
 (otherwise every request looks the role up in the database), and indexes on
 the columns your role filters and `where` clauses use.

@@ -39,7 +39,21 @@ What changed, each measured on its own (see below):
 
 Queries over 100k unindexed rows run at what TiDB delivers. The gateway spends less CPU on them, but it cannot make them faster.
 
-**Trade-off.** mimalloc keeps freed memory for reuse, so a busy gateway holds about 55 MiB instead of about 25 MiB.
+**Space and startup** of the final images, with the same limits as above. Peak memory is the container's high-water mark, read after each query of the sequence `posts_by_pk` → page → nested → introspection ran at 50 connections for 12 s, so each value includes the queries before it.
+
+| | Rust | Go |
+|---|---:|---:|
+| gateway binary | 14.9 MB (17.7 MB before fat LTO) | 13.4 MB |
+| seeder binary | 9.4 MB | 8.4 MB |
+| image | 70.7 MB, distroless glibc | 48.4 MB, Alpine |
+| ready after start | 0.70–0.81 s | 0.71–0.74 s |
+| memory at idle | 13.1–13.8 MiB | 4.8–5.5 MiB |
+| peak after `posts_by_pk` | 18 MiB | 12 MiB |
+| peak after page of 50 | 27 MiB | 31 MiB |
+| peak after nested lists | 50 MiB | 32 MiB |
+| peak after introspection | 53 MiB | 65 MiB |
+
+**Trade-off.** mimalloc keeps freed memory for reuse, so an idle gateway holds about 13.5 MiB instead of about 4 MiB, and a busy one keeps its high-water mark. Startup time is mostly connecting to TiDB and reading its schema, so it is the same for both.
 
 **Tips for your deployment**
 - **Role lookups:** `jwt.role_lookup.cache_seconds` caches the user → role lookup. Without it, every request makes one extra round trip to the database: a primary-key read takes two instead of one, and the profile shows the lookup at about 9% of the gateway's CPU. Set it when a role change may take that many seconds to apply.
