@@ -14,6 +14,7 @@ use gqlgate_graphql::{FieldError, InputObjectDef, InputValueDef, Map, TypeDef, T
 use gqlgate_rbac::Identity;
 
 use crate::cursor::go_json;
+use crate::errors::{invalid_filter, permission_error};
 use crate::runtime::{RelInfo, RoleView, Shared, TableInfo};
 use crate::scalars::{bind_value, scalar_for};
 use crate::sql::{Condition, placeholders, quote_ident};
@@ -343,6 +344,7 @@ pub(crate) fn bool_exp_types(rv: &RoleView, ti: &TableInfo) -> Result<Vec<TypeDe
         name,
         description: Some(format!("Row filter for {}.", ti.table.name)),
         fields: Default::default(),
+        filter: true,
     };
     exp.fields.insert("_and".into(), InputValueDef::new(list.clone()));
     exp.fields.insert("_or".into(), InputValueDef::new(list));
@@ -443,7 +445,7 @@ fn comparison_type(rv: &RoleView, name: Arc<str>, scalar: &Arc<str>, allowed: &[
         };
         (op.clone(), InputValueDef::new(ty).describe(op_description(op)))
     };
-    InputObjectDef { name, description: None, fields: allowed.iter().map(field).collect() }
+    InputObjectDef { name, description: None, fields: allowed.iter().map(field).collect(), filter: true }
 }
 
 fn op_description(op: &str) -> &'static str {
@@ -478,6 +480,15 @@ struct WhereCompiler<'a> {
     /// The subquery alias counter.
     aliases: usize,
     out: Condition,
+    /// Where in the `where` the compilation is, for the messages that name
+    /// the place.
+    path: Vec<Step<'a>>,
+}
+
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Key(&'a str),
+    Index(usize),
 }
 
 /// Where a bool_exp level's rows come from.
@@ -512,23 +523,26 @@ impl RoleView {
         id: &Identity,
         this: &str,
     ) -> Result<Condition, FieldError> {
-        let mut c = WhereCompiler { rv: self, id, aliases: 0, out: Condition::default() };
-        c.level(Scope { ti, qual: "", this, depth: 0 }, expr)?;
+        let mut c = WhereCompiler { rv: self, id, aliases: 0, out: Condition::default(), path: Vec::new() };
+        c.level(Scope { ti, qual: "", this, depth: 0 }, expr).map_err(invalid_filter)?;
         Ok(c.out)
     }
 }
 
-impl WhereCompiler<'_> {
+impl<'a> WhereCompiler<'a> {
     /// Compiles one bool_exp level: its fields in name order, ANDed.
-    fn level(&mut self, scope: Scope<'_>, expr: &Map) -> Result<(), FieldError> {
+    fn level(&mut self, scope: Scope<'_>, expr: &'a Map) -> Result<(), FieldError> {
         let start = self.out.sql.len();
         for (key, val) in expr {
-            // A null here can only come from a variable sent as null. Leaving
-            // the field out would widen the filter (to every row, for a
-            // delete), so it is an error, as is null on any operator below.
+            self.path.push(Step::Key(key));
+            // A null here comes from `null` or a variable sent as null, an
+            // error value from a variable that was not sent. Leaving the
+            // field out would widen the filter (to every row, for a delete),
+            // so both are errors, as they are on any operator below.
             if val.is_null() {
                 return Err(format!("{key}: null is not a valid filter; leave the field out instead").into());
             }
+            self.refuse_unsent(val)?;
             match &**key {
                 "_and" | "_or" => {
                     let Value::List(items) = val else { return Err(format!("{key} must be a list").into()) };
@@ -543,7 +557,9 @@ impl WhereCompiler<'_> {
                             self.out.sql.push_str(if &**key == "_or" { " OR " } else { " AND " });
                         }
                         self.out.sql.push('(');
+                        self.path.push(Step::Index(i));
                         self.level(scope, m)?;
+                        self.path.pop();
                         self.out.sql.push(')');
                     }
                     self.out.sql.push(')');
@@ -563,6 +579,7 @@ impl WhereCompiler<'_> {
                     None => self.column(scope, start, key, val)?,
                 },
             }
+            self.path.pop();
         }
         if self.out.sql.len() == start {
             self.out.sql.push_str(ALWAYS);
@@ -577,7 +594,23 @@ impl WhereCompiler<'_> {
         }
     }
 
-    fn column(&mut self, scope: Scope<'_>, start: usize, key: &str, val: &Value) -> Result<(), FieldError> {
+    /// Fails on the value of a filter field given a variable that was not
+    /// sent, naming its place: `where._or[1].id._eq: variable $id was not
+    /// provided; …`.
+    fn refuse_unsent(&self, val: &Value) -> Result<(), FieldError> {
+        let Value::Error(e) = val else { return Ok(()) };
+        let mut at = String::from("where");
+        for step in &self.path {
+            // Writing to a String cannot fail.
+            let _ = match step {
+                Step::Key(k) => write!(at, ".{k}"),
+                Step::Index(i) => write!(at, "[{i}]"),
+            };
+        }
+        Err(format!("{at}: {}", e.message).into())
+    }
+
+    fn column(&mut self, scope: Scope<'_>, start: usize, key: &str, val: &'a Value) -> Result<(), FieldError> {
         let ti = scope.ti;
         // Read and filter visibility are re-checked here: the input types
         // already hide such columns, but values arriving through variables
@@ -597,6 +630,9 @@ impl WhereCompiler<'_> {
             if !ti.op_allowed(&col.name, op) {
                 return Err(format!("operator {} is not allowed on {}", quote(op), quote(key)).into());
             }
+            self.path.push(Step::Key(op));
+            self.refuse_unsent(arg)?;
+            self.path.pop();
             self.and(start);
             self.rv.column_cond(col, &col_ref, op, arg, &mut self.out)?;
         }
@@ -610,7 +646,7 @@ impl WhereCompiler<'_> {
     /// filter for the role is applied inside the subquery (so hidden rows can
     /// never be matched), and every level gets its own alias, which keeps
     /// self-referential relationships unambiguous.
-    fn relationship(&mut self, scope: Scope<'_>, rel: &RelInfo, val: &Value) -> Result<(), FieldError> {
+    fn relationship(&mut self, scope: Scope<'_>, rel: &RelInfo, val: &'a Value) -> Result<(), FieldError> {
         let Value::Map(m) = val else {
             return Err(format!("filter on relationship {} must be an object", quote(&rel.name)).into());
         };
@@ -639,7 +675,7 @@ impl WhereCompiler<'_> {
             // table keeps it scoped there (table-qualified references in the
             // filter keep working) while the outer level sees only the alias.
             Some(filter) => {
-                let (sql, args) = filter.sql(&self.id.claims)?;
+                let (sql, args) = filter.sql(&self.id.claims).map_err(permission_error)?;
                 self.out.args.extend(args);
                 write!(self.out.sql, "EXISTS (SELECT 1 FROM (SELECT * FROM {table} WHERE {sql}) AS {alias} WHERE ")
             }
@@ -744,13 +780,20 @@ impl RoleView {
                 out.args.push(bind_value(col, val)?);
                 let _ = write!(out.sql, "JSON_CONTAINS({col_ref}, ?)");
             }
-            // Is there such a top-level key?
+            // Is there such a top-level key? The key is compared as a string,
+            // never parsed as a JSON path: `CONCAT('$.', ?)` failed on keys
+            // with spaces and made `*` a wildcard, and TiDB still reads a
+            // quoted `$."*"` as one. Like JSON_CONTAINS_PATH, a document that
+            // is no object has no key, and a NULL column gives NULL.
             ("_has_key", "JSON") => {
                 let Value::Str(key) = val else {
                     return Err(format!("{}._has_key expects a string", col.name).into());
                 };
                 out.args.push(Value::Str(key.clone()));
-                let _ = write!(out.sql, "JSON_CONTAINS_PATH({col_ref}, 'one', CONCAT('$.', ?))");
+                let _ = write!(
+                    out.sql,
+                    "(JSON_TYPE({col_ref}) = 'OBJECT' AND JSON_CONTAINS(JSON_KEYS({col_ref}), JSON_QUOTE(?)))"
+                );
             }
             _ => {
                 return Err(format!("unsupported operator {} on column {}", quote(op), quote(&col.name)).into());

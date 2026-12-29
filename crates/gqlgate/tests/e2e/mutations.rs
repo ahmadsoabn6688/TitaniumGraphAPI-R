@@ -433,6 +433,45 @@ async fn test_structured_db_errors() {
     r.must_fail("Duplicate entry");
 }
 
+/// The mutation root fields of a request commit one by one: when a later one
+/// fails, and null propagation leaves `data` null, the errors still have to
+/// say that an earlier one was applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_failed_request_tells_about_earlier_commits() {
+    let Some(env) = Env::new(Setup::default()).await else { return };
+    let admin = env.token("admin", 4);
+    let applied = "SELECT COUNT(*) FROM posts WHERE title = 'applied'";
+    let q = r#"mutation($long: String!) {
+        a: insert_posts_one(object: {author_id: 1, title: "applied"}) { id }
+        b: insert_posts(objects: [{author_id: 1, title: $long}]) { affected_rows }
+        c: insert_posts_one(object: {author_id: 1, title: "applied"}) { id } }"#;
+    let r = env.gql(&admin, q, json!({"long": "x".repeat(300)})).await;
+    assert!(r.data.is_null(), "{}", r.raw);
+    want_code(&r, "data_too_long");
+    assert_eq!(r.errors[0].path, [json!("b")], "{}", r.raw);
+    assert!(r.errors.iter().all(|e| e.extensions["mutation_applied"] == true), "{}", r.raw);
+    // Not one transaction: a stays committed. b is non-null, so its failure
+    // nulls data and c is not run.
+    assert_eq!(env.query_int(applied, &[]).await, 1, "a committed, c did not run");
+
+    // After a nullable field fails, the next one runs.
+    let q = r#"mutation($long: String!) {
+        a: insert_posts_one(object: {author_id: 1, title: "applied"}) { id }
+        b: insert_posts_one(object: {author_id: 1, title: $long}) { id }
+        c: insert_posts_one(object: {author_id: 1, title: "applied"}) { id } }"#;
+    let r = env.gql(&admin, q, json!({"long": "x".repeat(300)})).await;
+    want_null(&r, "b");
+    assert!(r.get("c.id").is_i64(), "{}", r.raw);
+    assert!(r.errors.iter().all(|e| e.extensions["mutation_applied"] == true), "{}", r.raw);
+    assert_eq!(env.query_int(applied, &[]).await, 3, "a and c committed");
+
+    // Nothing committed: no flag.
+    let q = "mutation($long: String!) { insert_posts(objects: [{author_id: 1, title: $long}]) { affected_rows } }";
+    let r = env.gql(&admin, q, json!({"long": "x".repeat(300)})).await;
+    want_code(&r, "data_too_long");
+    assert!(r.errors.iter().all(|e| e.extensions.get("mutation_applied").is_none()), "{}", r.raw);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_response_row_limit() {
     let Some(env) = Env::new(Setup::default().config(|c| c.server.max_response_rows = 3)).await else { return };

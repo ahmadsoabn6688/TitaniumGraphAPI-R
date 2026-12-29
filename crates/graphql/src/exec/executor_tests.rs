@@ -203,18 +203,22 @@ async fn picks_the_operation() {
         (
             all,
             None,
-            r#"{"data":null,"errors":[{"message":"Must provide operation name if query contains multiple operations.","locations":[]}]}"#,
+            r#"{"data":null,"errors":[{"message":"Must provide operation name if query contains multiple operations.","locations":[],"extensions":{"code":"validation_failed"}}]}"#,
         ),
-        (all, Some("X"), r#"{"data":null,"errors":[{"message":"Unknown operation named \"X\".","locations":[]}]}"#),
+        (
+            all,
+            Some("X"),
+            r#"{"data":null,"errors":[{"message":"Unknown operation named \"X\".","locations":[],"extensions":{"code":"validation_failed"}}]}"#,
+        ),
         (
             "fragment Example on Query { a }",
             None,
-            r#"{"data":null,"errors":[{"message":"Must provide an operation.","locations":[]}]}"#,
+            r#"{"data":null,"errors":[{"message":"Must provide an operation.","locations":[],"extensions":{"code":"validation_failed"}}]}"#,
         ),
         (
             "{ a } type Query { a: String }",
             None,
-            r#"{"data":null,"errors":[{"message":"GraphQL cannot execute a request containing a ObjectDefinition","locations":[]}]}"#,
+            r#"{"data":null,"errors":[{"message":"GraphQL cannot execute a request containing a ObjectDefinition","locations":[],"extensions":{"code":"validation_failed"}}]}"#,
         ),
     ] {
         let mut p = params(&s, q);
@@ -235,7 +239,7 @@ async fn invalid_variables_stop_the_execution() {
     let r = run(&s, "query q($x: Int!) { a(x: $x) }").await;
     assert_eq!(
         body(&r),
-        r#"{"data":null,"errors":[{"message":"Variable \"$x\" of required type \"Int!\" was not provided.","locations":[{"line":1,"column":9}]}]}"#
+        r#"{"data":null,"errors":[{"message":"Variable \"$x\" of required type \"Int!\" was not provided.","locations":[{"line":1,"column":9}],"extensions":{"code":"validation_failed"}}]}"#
     );
 }
 

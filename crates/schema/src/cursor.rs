@@ -22,6 +22,7 @@ use gqlgate_graphql::exec::{parse_json, write_json};
 use gqlgate_graphql::gofmt::format_value;
 use gqlgate_graphql::{FieldError, Map, Value};
 
+use crate::errors::CODE_INVALID_CURSOR;
 use crate::sql::{Condition, placeholders, quote_ident, quoted_list};
 
 /// Accepts non-zero trailing bits, as Go does.
@@ -119,7 +120,7 @@ pub(crate) fn encode_cursor(keys: &[Value], shape: &str) -> String {
 /// returning the key values to seek after: strings, and bytes for raw-byte
 /// keys (bound as bytes, so the comparison stays binary-exact).
 pub(crate) fn decode_cursor(cursor: &str, shape: &str, key_len: usize) -> Result<Vec<Value>, FieldError> {
-    let invalid = || FieldError::new("invalid cursor");
+    let invalid = || FieldError::coded(CODE_INVALID_CURSOR, "invalid cursor");
     let token: String = cursor.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
     let raw = LENIENT.decode(token).map_err(|_| invalid())?;
     let data = parse_json(&raw).map_err(|_| invalid())?;
@@ -139,7 +140,10 @@ pub(crate) fn decode_cursor(cursor: &str, shape: &str, key_len: usize) -> Result
     match data.key("s") {
         Value::Str(s) if **s == *shape => {}
         Value::Str(_) | Value::Null => {
-            return Err("cursor does not match this query's filter; start a fresh page without `after`".into());
+            return Err(FieldError::coded(
+                CODE_INVALID_CURSOR,
+                "cursor does not match this query's filter; start a fresh page without `after`",
+            ));
         }
         _ => return Err(invalid()),
     }

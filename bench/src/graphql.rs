@@ -394,6 +394,7 @@ fn input_object(name: &str, fields: Vec<(&str, InputValueDef)>) -> TypeDef {
         name: name.into(),
         description: None,
         fields: fields.into_iter().map(|(n, f)| (n.into(), f)).collect(),
+        ..Default::default()
     })
 }
 

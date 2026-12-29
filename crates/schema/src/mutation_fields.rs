@@ -12,6 +12,7 @@ use gqlgate_rbac::{Identity, OpAccess};
 
 use crate::aggregate::count_scalar;
 use crate::builder::{OptionalFields, unique_lookups};
+use crate::errors::invalid_input;
 use crate::hooks::Operation;
 use crate::mutate::WriteOpts;
 use crate::read::key_cond;
@@ -94,6 +95,7 @@ fn input_type(def: &mut SchemaDef, name: String, fields: Vec<(Arc<str>, InputVal
         name: name.clone(),
         description: None,
         fields: fields.into_iter().collect(),
+        ..Default::default()
     }));
     Some(TypeRef::Named(name).non_null())
 }
@@ -125,7 +127,8 @@ struct Call {
 
 impl Call {
     fn map_arg(&self, name: &str) -> Result<&Map, FieldError> {
-        self.args.get(name).and_then(Value::as_map).ok_or_else(|| format!("argument {name:?} must be an object").into())
+        let not_an_object = || invalid_input(format!("argument {name:?} must be an object"));
+        self.args.get(name).and_then(Value::as_map).ok_or_else(not_an_object)
     }
     fn opts(&self, key_cols: Option<&[Arc<str>]>) -> WriteOpts {
         WriteOpts { returning: self.returning.clone(), key_cols: key_cols.map(<[_]>::to_vec) }

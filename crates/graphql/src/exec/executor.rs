@@ -19,7 +19,7 @@ use indexmap::IndexMap;
 use super::json::{write_errors, write_json, write_json_str};
 use super::{ExecContext, FieldResult, ResolveInfo, ResolveParams, Resolved, Resolver};
 use crate::ast::{self, Definition, Document, OperationDefinition, OperationType, Selection, SelectionSet};
-use crate::error::{FieldError, GqlError, PathSegment};
+use crate::error::{CODE_INTERNAL_ERROR, CODE_VALIDATION_FAILED, FieldError, GqlError, PathSegment};
 use crate::gofmt::format_value;
 use crate::schema::Schema;
 use crate::types::{FieldDef, ObjectDef, TypeDef, TypeRef};
@@ -218,7 +218,7 @@ pub async fn execute(params: ExecParams) -> Response {
     let started = prepare(&schema, &document, operation_name.as_deref().unwrap_or_default(), &variables);
     let (operation, root, variables) = match started {
         Ok(s) => s,
-        Err(e) => return Response::from_errors(vec![e]),
+        Err(e) => return Response::from_errors(vec![e.or_code(CODE_VALIDATION_FAILED)]),
     };
     let fragments = document
         .definitions
@@ -645,9 +645,10 @@ impl<'s> Executor<'s> {
                 let (parent, field) = self.field_name(at);
                 return self.fail(
                     at,
-                    FieldError::new(format!(
-                        "User Error: expected iterable, but did not find one for field {parent}.{field}."
-                    )),
+                    FieldError::coded(
+                        CODE_INTERNAL_ERROR,
+                        format!("User Error: expected iterable, but did not find one for field {parent}.{field}."),
+                    ),
                 );
             };
             let kind = Kind::List { plan: at.plan, field: at.field, depth: at.depth };
@@ -717,18 +718,24 @@ impl<'s> Executor<'s> {
             let (parent, field) = self.field_name(at);
             return self.fail(
                 at,
-                FieldError::new(format!(
-                    "Abstract type {name} must resolve to an Object type at runtime for field {parent}.{field} with \
-                     value \"{}\", received \"<nil>\".",
-                    format_value(value)
-                )),
+                FieldError::coded(
+                    CODE_INTERNAL_ERROR,
+                    format!(
+                        "Abstract type {name} must resolve to an Object type at runtime for field {parent}.{field} \
+                         with value \"{}\", received \"<nil>\".",
+                        format_value(value)
+                    ),
+                ),
             );
         };
         match self.schema.get_type(&object) {
             Some(TypeDef::Object(o)) if self.schema.is_possible_type(name, &object) => self.enter(at, o, value),
             _ => self.fail(
                 at,
-                FieldError::new(format!("Runtime Object type \"{object}\" is not a possible type for \"{name}\".")),
+                FieldError::coded(
+                    CODE_INTERNAL_ERROR,
+                    format!("Runtime Object type \"{object}\" is not a possible type for \"{name}\"."),
+                ),
             ),
         }
     }
@@ -771,7 +778,8 @@ impl<'s> Executor<'s> {
             return Completed::Done; // slots start out as null
         }
         let (parent, field) = self.field_name(at);
-        self.fail(at, FieldError::new(format!("Cannot return null for non-nullable field {parent}.{field}.")))
+        let message = format!("Cannot return null for non-nullable field {parent}.{field}.");
+        self.fail(at, FieldError::coded(CODE_INTERNAL_ERROR, message))
     }
 
     fn panicked(&mut self, at: &Position<'s>, panic: &(dyn Any + Send)) -> Completed<'s> {
@@ -1042,7 +1050,7 @@ impl<'s> Executor<'s> {
 /// What clients see of a bug. The details may tell about code or data, so
 /// they only go to the log.
 fn internal_error(field: &str) -> FieldError {
-    FieldError::new(format!("field {field}: internal error"))
+    FieldError::coded(CODE_INTERNAL_ERROR, format!("field {field}: internal error"))
 }
 
 /// Logs the panic of a field and returns the error it reports.

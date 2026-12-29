@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gqlgate_graphql::ast::OperationType;
 use gqlgate_graphql::{GqlError, Map};
 use gqlgate_rbac::Identity;
+use hyper::StatusCode;
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -14,6 +15,7 @@ use super::conn::{Authorized, Conn, Ops};
 use super::prepare::{Prepared, prepare};
 use super::protocol;
 use crate::State;
+use crate::http::status_code;
 use crate::request::GraphqlRequest;
 use crate::respond::{self, Operation, query_timeout};
 
@@ -78,7 +80,7 @@ impl Op {
             Authorized::Closed => return Ok(()),
             Authorized::Retry => {
                 let e = "the connection could not be re-authenticated just now (role lookup busy or slow); try again";
-                return self.fail(vec![GqlError::new(e)]).await;
+                return self.fail(vec![busy(e)]).await;
             }
         };
         let prepared = match self.prepare(&st, &id) {
@@ -94,7 +96,7 @@ impl Op {
                 "server busy: no free execution slot within {} (server.subscriptions.max_concurrent_polls); try again",
                 gqlgate_config::format_duration(query_timeout(&prepared.st))
             );
-            return self.fail(vec![GqlError::new(e)]).await;
+            return self.fail(vec![busy(e)]).await;
         }
         message.extend_from_slice(protocol::END);
         self.end([message, protocol::complete_message(&self.id)]).await
@@ -204,4 +206,9 @@ impl Op {
             ops.by_id.remove(&self.id);
         }
     }
+}
+
+/// An operation refused for lack of capacity: what HTTP answers with 503.
+fn busy(message: impl Into<String>) -> GqlError {
+    GqlError::new(message).or_code(&status_code(StatusCode::SERVICE_UNAVAILABLE))
 }

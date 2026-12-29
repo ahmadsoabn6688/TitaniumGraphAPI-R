@@ -4,9 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gqlgate_graphql::GqlError;
 use gqlgate_graphql::ast::{Definition, Document, FragmentDefinition, OperationDefinition, OperationType, Selection};
+use gqlgate_graphql::{CODE_VALIDATION_FAILED, GqlError};
+use hyper::StatusCode;
 
+use crate::http::status_code;
 use crate::respond::{self, Rejected};
 use crate::{RoleSchema, State};
 
@@ -34,31 +36,34 @@ impl Prepared {
 /// request is checked (depth limit, schema validation), and for a
 /// subscription also requires a single root field and looks up its interval.
 pub(crate) fn prepare(st: &Arc<State>, role: &Arc<str>, query: &str, op_name: &str) -> Result<Prepared, Vec<GqlError>> {
-    let fail = |message: String| Err(vec![GqlError::new(message)]);
+    // The codes of the HTTP refusals of the same requests.
+    let fail = |code: &str, message: String| Err(vec![GqlError::new(message).or_code(code)]);
+    let bad = |message: String| fail(&status_code(StatusCode::BAD_REQUEST), message);
+    let invalid = |message: String| fail(CODE_VALIDATION_FAILED, message);
     let Some(schema) = st.roles.get(role) else {
-        return fail(format!("no schema for role {role}"));
+        return fail(&status_code(StatusCode::FORBIDDEN), format!("no schema for role {role}"));
     };
     if query.trim().is_empty() {
-        return fail("request has no query".into());
+        return bad("request has no query".into());
     }
     let document = match respond::prepare(st, schema, query) {
         Ok(d) => d,
-        Err(Rejected::TooDeep(e)) => return fail(e),
+        Err(Rejected::TooDeep(e)) => return bad(e),
         Err(Rejected::Invalid(errors)) => return Err(errors),
     };
     let operation = match find_operation(&document, op_name) {
         Ok(op) => op,
-        Err(e) => return fail(e),
+        Err(e) => return invalid(e),
     };
     let op_type = operation.operation;
     // Validation does not reject an operation whose root type the schema
     // lacks (the executor would, with a vaguer message).
     match op_type {
         OperationType::Subscription if schema.schema.subscription_type().is_none() => {
-            return fail(format!("role {role} has no subscriptions (grant select.subscribe on a table)"));
+            return invalid(format!("role {role} has no subscriptions (grant select.subscribe on a table)"));
         }
         OperationType::Mutation if schema.schema.mutation_type().is_none() => {
-            return fail(format!("role {role} has no mutations"));
+            return invalid(format!("role {role} has no mutations"));
         }
         _ => {}
     }
@@ -66,7 +71,7 @@ pub(crate) fn prepare(st: &Arc<State>, role: &Arc<str>, query: &str, op_name: &s
     let mut interval = Duration::ZERO;
     if op_type == OperationType::Subscription {
         let [name] = names[..] else {
-            return fail(format!("a subscription must select exactly one root field (got {})", names.len()));
+            return invalid(format!("a subscription must select exactly one root field (got {})", names.len()));
         };
         let own = schema.poll_intervals.get(name).copied().filter(|i| !i.is_zero());
         interval = own.unwrap_or_else(|| st.cfg.server.subscriptions.poll_interval());

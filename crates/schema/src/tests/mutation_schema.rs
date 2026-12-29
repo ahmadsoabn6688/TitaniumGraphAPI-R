@@ -211,6 +211,7 @@ async fn mutation_response_avoids_custom_types() {
         name: "users_mutation_response".into(),
         description: None,
         fields: [("x".into(), InputValueDef::new(TypeRef::named("String")))].into_iter().collect(),
+        ..Default::default()
     };
     let ok = Value::map([("ok".into(), Value::from(true))].into());
     let mut publish = FieldDef::new(

@@ -717,3 +717,62 @@ async fn test_demo_config_runtime() {
     as_role(&env, &root, "author", "{ users_by_pk(id: 1) { metadata { tier } } }").await.must_fail("metadata");
     want_forbidden(&env, "ada may not act as admin", &ada, "admin").await;
 }
+
+/// Every error carries an `extensions.code`: the gateway's own, and a hook's
+/// (its own code, or `hook_error`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_every_error_has_a_code() {
+    use gqlgate::prelude::{CustomField, FieldDef, Operation, Resolved, Resolver, hook_fn};
+
+    let custom = |name: &str, result: fn() -> Result<Value, FieldError>| CustomField {
+        name: name.into(),
+        operation: Operation::Query,
+        allowed_roles: vec![],
+        field: FieldDef::new(
+            TypeRef::named("String"),
+            Resolver::new(move |_| Resolved::defer(async move { result() })),
+        ),
+        types: vec![],
+    };
+    let setup = Setup::default()
+        .extra_yaml("hooks:\n  tables:\n    comments:\n      before_insert: [e2e_refuse]\n")
+        .registry(|r| {
+            r.custom_field(custom("plain_failure", || Err("no luck".into())));
+            r.custom_field(custom("coded_failure", || Err(FieldError::coded("teapot", "short and stout"))));
+            r.mutation_hook("e2e_refuse", hook_fn(|_| Box::pin(async { Err("comments are closed".into()) })));
+        });
+    let Some(env) = Env::new(setup).await else { return };
+    let admin = env.token("admin", 4);
+    for (query, vars, code) in [
+        ("{ posts_connection { nodes { id }", json!({}), "parse_failed"),
+        ("{ nope }", json!({}), "validation_failed"),
+        ("query($id: BigInt!) { posts_by_pk(id: $id) { id } }", json!({}), "validation_failed"),
+        ("query($id: BigInt!) { posts_by_pk(id: $id) { id } }", json!({"id": "x"}), "validation_failed"),
+        (r#"{ posts_connection(after: "x") { nodes { id } } }"#, json!({}), "invalid_cursor"),
+        (
+            "query($id: BigInt) { posts_aggregate(where: {id: {_eq: $id}}) { count } }",
+            json!({"id": null}),
+            "invalid_filter",
+        ),
+        (
+            "query($w: posts_bool_exp) { posts_aggregate(where: $w) { count } }",
+            json!({"w": {"_not": null}}),
+            "invalid_filter",
+        ),
+        ("{ posts_connection(first: -1) { nodes { id } } }", json!({}), "invalid_input"),
+        ("mutation($b: String) { update_posts_by_pk(id: 1, _set: {body: $b}) { id } }", json!({}), "invalid_input"),
+        ("{ plain_failure }", json!({}), "hook_error"),
+        ("{ coded_failure }", json!({}), "teapot"),
+        (
+            r#"mutation { insert_comments_one(object: {post_id: 1, user_id: 1, body: "x"}) { id } }"#,
+            json!({}),
+            "hook_error",
+        ),
+    ] {
+        let r = env.gql(&admin, query, vars).await;
+        assert!(!r.errors.is_empty(), "{query}: {}", r.raw);
+        for e in &r.errors {
+            assert_eq!(e.code(), code, "{query}: {}", r.raw);
+        }
+    }
+}

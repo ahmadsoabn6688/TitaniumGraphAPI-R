@@ -135,6 +135,7 @@ fn coerces_scalars_and_nulls() {
         ("String", r#"{"v":"a"}"#, "\"a\""),
         ("String = \"d\"", "{}", "\"d\""),
         ("String = \"d\"", r#"{"v":null}"#, "null"),
+        ("String = null", "{}", "null"),
         ("String!", "{}", "Variable \"$v\" of required type \"String!\" was not provided."),
         ("String!", r#"{"v":null}"#, "Variable \"$v\" of non-null type \"String!\" must not be null."),
         // Integers and whole floats are interchangeable.
@@ -235,6 +236,12 @@ async fn arguments_from_literals_and_variables() {
         ("defaults(input: {})", Some(r#"{"x":7}"#)),
         // A variable that was not sent leaves the field to its default.
         ("defaults(input: {x: $null, y: 1})", Some(r#"{"x":7,"y":1}"#)),
+        // A null literal is null: in an input object, not the default; as an
+        // argument, not supplied.
+        ("defaults(input: {x: null, y: 1})", Some(r#"{"x":null,"y":1}"#)),
+        (r#"object(input: {a: null, c: "x"})"#, Some(r#"{"a":null,"c":"x"}"#)),
+        (r#"list(input: ["a", null])"#, Some(r#"["a",null]"#)),
+        ("nullable(input: null)", None),
     ] {
         let q = format!("query q($null: String, $set: String = \"x\") {{ f: {field} }}");
         let r = run(&s, &q).await;
@@ -257,6 +264,10 @@ fn validates_literals() {
     for (ty, literal, want) in [
         ("Int", "1", ""),
         ("Int!", "$v", ""),
+        ("Int", "null", ""),
+        ("Int!", "null", "Expected \"Int!\", found null."),
+        ("[Int!]", "[1, null]", "In element #1: Expected \"Int!\", found null."),
+        ("TestInputObject", "{c: null}", "In field \"c\": Expected \"String!\", found null."),
         ("Int", "\"a\\n\"", "Expected type \"Int\", found \"a\\n\"."),
         ("Int", "1.0", "Expected type \"Int\", found 1.0."),
         ("Color", "RED", ""),
@@ -342,4 +353,34 @@ fn reasons_are_limited() {
 
     // Nothing wrong: the limit does not matter.
     assert_eq!(is_valid_input_value(&s, &nested(250, &vec!["{\"n\":1}"; 120_000].join(",")), &filter), (true, vec![]));
+}
+
+/// In a filter, a field given a variable that was not sent becomes an error
+/// value (leaving it out would widen the filter); elsewhere it is left out.
+#[test]
+fn unsent_variables_in_filters_are_errors() {
+    let TypeDef::InputObject(filter) =
+        input_object("Filter", vec![("n", input("Int")), ("d", input("Int").default(3))])
+    else {
+        panic!()
+    };
+    let s = schema(vec![
+        object("Query", vec![("rows", echo_def(input("Filter"))), ("object", echo_def(input("TestInputObject")))]),
+        TypeDef::InputObject(crate::types::InputObjectDef { filter: true, ..filter }),
+        input_object("TestInputObject", vec![("a", input("String"))]),
+    ]);
+    let coerce = |ty: &str, literal: &str, variables: &Map| {
+        let doc = doc(&format!("{{ f(x: {literal}) }}"));
+        let Definition::Operation(op) = &doc.definitions[0] else { panic!() };
+        let crate::ast::Selection::Field(f) = &op.selection_set.selections[0] else { panic!() };
+        value_from_ast(&s, Some(&f.arguments[0].value), &crate::testutil::ty(ty), Some(variables))
+    };
+    let none = Map::new();
+    let got = coerce("Filter", "{n: $v, d: $v}", &none);
+    let Value::Error(e) = got.key("n") else { panic!("{got:?}") };
+    assert_eq!(e.message, "variable $v was not provided; send it or remove the condition");
+    assert_eq!(got.key("d"), &Value::Int(3), "a field default still applies");
+    let sent = Map::from([("v".into(), Value::Int(1))]);
+    assert_eq!(coerce("Filter", "{n: $v}", &sent).key("n"), &Value::Int(1));
+    assert_eq!(coerce("TestInputObject", "{a: $v}", &none), Value::map(Map::new()));
 }

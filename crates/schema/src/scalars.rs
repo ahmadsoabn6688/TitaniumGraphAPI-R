@@ -308,6 +308,7 @@ pub(crate) fn literal_value(n: &ValueNode) -> Option<Value> {
         ValueKind::Variable(_) => return None,
         ValueKind::String(s) | ValueKind::Enum(s) => Value::Str(s.clone()),
         ValueKind::Boolean(b) => Value::Bool(*b),
+        ValueKind::Null => Value::Null,
         ValueKind::Int(s) => s.parse().map(Value::Int).unwrap_or_else(|_| Value::Str(s.clone())),
         ValueKind::Float(s) => parse_float(s).map(Value::Float).unwrap_or_else(|| Value::Str(s.clone())),
         ValueKind::List(items) => Value::list(items.iter().map(|i| literal_value(i).unwrap_or_default()).collect()),

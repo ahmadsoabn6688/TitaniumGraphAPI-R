@@ -12,6 +12,7 @@ use futures::{SinkExt, StreamExt};
 use gqlgate_graphql::Value;
 use gqlgate_graphql::exec::parse_json;
 use gqlgate_rbac::Identity;
+use hyper::StatusCode;
 use hyper::header::HeaderMap;
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
@@ -28,6 +29,7 @@ use tokio_util::task::TaskTracker;
 use super::op::{Op, OpHandle};
 use super::protocol::{self, AuthHeaders, identity_key, init_headers};
 use super::{Slot, Timings};
+use crate::http::status_code;
 use crate::request::{GraphqlRequest, field};
 use crate::{MAX_BODY_BYTES, Server, State, auth};
 
@@ -475,7 +477,8 @@ impl Conn {
                 self.tasks.spawn(op.run());
             }
             Err(e) => {
-                self.send(protocol::error_message(&id, &[gqlgate_graphql::GqlError::new(e)])).await;
+                let e = gqlgate_graphql::GqlError::new(e).or_code(&status_code(StatusCode::TOO_MANY_REQUESTS));
+                self.send(protocol::error_message(&id, &[e])).await;
             }
         }
     }

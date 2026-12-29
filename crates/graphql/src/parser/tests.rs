@@ -295,7 +295,6 @@ fn useful_errors() {
         ("query Foo($x: Complex = { a: { b: [ $var ] } }) { field }", "(1:37) Unexpected $"),
         ("fragment on on on { on }", "(1:10) Unexpected Name \"on\""),
         ("{ ...on }'", "(1:9) Expected Name, found }"),
-        ("{ fieldWithNullableStringInput(input: null) }'", "(1:39) Unexpected Name \"null\""),
         ("{ }", "(1:1) Unexpected empty IN {}"),
         ("{ a() }", "(1:4) Unexpected empty IN ()"),
         ("query () { a }", "(1:7) Unexpected empty IN ()"),
@@ -345,12 +344,17 @@ fn keywords_as_names() {
 
 #[test]
 fn values() {
-    let shown = format!("{:?}", value("[1, -2.5e3, \"a\", true, false, RED, {k: $v}, []]"));
-    for part in ["Int(\"1\")", "Float(\"-2.5e3\")", "String(\"a\")", "Boolean(true)", "Boolean(false)", "Enum(\"RED\")"]
-    {
+    let shown = format!("{:?}", value("[1, -2.5e3, \"a\", true, false, null, RED, {k: $v, n: null}, []]"));
+    let parts =
+        ["Int(\"1\")", "Float(\"-2.5e3\")", "String(\"a\")", "Boolean(true)", "Boolean(false)", "Enum(\"RED\")"];
+    for part in parts {
         assert!(shown.contains(part), "{shown}");
     }
     assert!(matches!(value("$v"), ValueKind::Variable(n) if &*n.value == "v"));
+    // graphql-go v0.8.1 has no null literal: "Unexpected Name \"null\"".
+    assert!(matches!(value("null"), ValueKind::Null));
+    assert_eq!(shown.matches("Null").count(), 2, "{shown}");
+    assert_parses(&["query($x: Int = null, $y: [Int] = [null]) { f(a: null, b: {c: null}) }"]);
     assert_eq!(string(r#""a\u0041""#), "aA");
     assert_eq!(string("\"\"\"\n  a\n    b\n\"\"\""), "a\n  b");
     assert_eq!(string("\"Has a фы世界 multi-byte character.\""), "Has a фы世界 multi-byte character.");

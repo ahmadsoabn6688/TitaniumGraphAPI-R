@@ -167,6 +167,8 @@ pub enum ValueKind {
     Float(Arc<str>),
     String(Arc<str>),
     Boolean(bool),
+    /// graphql-go v0.8.1 has no null literal; the GraphQL spec does.
+    Null,
     Enum(Arc<str>),
     List(Vec<ValueNode>),
     Object(Vec<ObjectField>),

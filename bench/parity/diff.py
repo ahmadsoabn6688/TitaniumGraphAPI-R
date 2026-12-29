@@ -145,22 +145,48 @@ Q = [
     ("signup_duplicate", "anon", 'mutation { signup(username: "zed", password: "pw-123456", name: "Zed", email: "zed2@example.com") }', None, {}),
     ("signin_ok", "anon", 'mutation { signin(username: "zed", password: "pw-123456") }', None, {}),
     ("signin_bad", "anon", 'mutation { signin(username: "zed", password: "wrong-password") }', None, {}),
-    # --- nulls: the one intentional difference ---------------------------------
+    # --- corrections (README, Differences): intentional ---------------------------
+    ("first_zero", "admin", "{ posts_connection(first: 0) { nodes { id } page_info { has_next_page end_cursor } } }", None, {}),
+    ("json_has_key_literal", "admin", '{ users_connection(where: {metadata: {_has_key: "*"}}) { nodes { id } } }', None, {}),
+    ("unsent_filter_variable", "admin", "query($v: BigInt) { posts_aggregate(where: {id: {_eq: $v}}) { count } }", {}, {}),
     ("null_eq_variable", "admin", "query($v: BigInt) { posts_aggregate(where: {id: {_eq: $v}}) { count } }", {"v": None}, {}),
     ("null_set_variable", "admin", "mutation($b: String) { update_posts_by_pk(id: 2, _set: {body: $b}) { id body } }", {"b": None}, {}),
+    ("null_literal_set", "admin", "mutation { update_posts_by_pk(id: 2, _set: {body: null}) { id body } }", None, {}),
 ]
 
 INTENTIONAL = {
     "token_garbage": "Rust requires strict base64url in tokens (README, Differences); both answer 401",
+    "mutation_partial_failure": "Rust flags the errors with mutation_applied: an earlier field committed",
+    "first_zero": "Rust says has_next_page: true when a row matches; Go always said false",
+    "json_has_key_literal": "Rust compares the key literally; Go read \"*\" as a JSON path wildcard",
+    "unsent_filter_variable": "an unsent filter variable is an error in Rust; Go dropped the condition and matched every row",
     "null_eq_variable": "a null comparison is an error in Rust; Go dropped it and matched every row",
     "null_set_variable": "Rust sets NULL; Go dropped the column and refused the empty _set",
+    "null_literal_set": "Rust parses the null literal (GraphQL spec) and sets NULL; graphql-go v0.8.1 has no null literal",
+}
+
+# extensions.code values the Go version does not send (it has no code for
+# these errors): README "Differences from the Go version". They are left out
+# of the comparison, so the messages are still compared.
+RUST_ONLY_CODES = {
+    "parse_failed", "validation_failed", "invalid_filter", "invalid_cursor", "invalid_input", "hook_error",
+    "internal_error", "bad_request", "unauthorized", "forbidden", "method_not_allowed", "payload_too_large",
+    "unsupported_media_type", "too_many_requests", "service_unavailable",
 }
 
 
 def canon(v):
     """Order-insensitive form; volatile values masked."""
     if isinstance(v, dict):
-        return {k: canon(x) for k, x in v.items()}
+        v = {k: canon(x) for k, x in v.items()}
+        ext = v.get("extensions")
+        if "message" in v and isinstance(ext, dict) and ext.get("code") in RUST_ONLY_CODES:
+            ext = {k: x for k, x in ext.items() if k != "code"}
+            if ext:
+                v["extensions"] = ext
+            else:
+                del v["extensions"]
+        return v
     if isinstance(v, list):
         items = [canon(x) for x in v]
         return items
@@ -288,7 +314,7 @@ def main():
             status, h, raw = http(base + path, data, headers, method)
             keep = {k.lower(): v for k, v in h.items() if k.lower().startswith("access-control") or k.lower() == "content-type"}
             body = parse(raw) if name != "graphiql_page" else {"has_graphiql": b"graphiql" in raw.lower()}
-            pair.append((status, keep, body))
+            pair.append((status, keep, canon(body)))
         compare(name, pair[0], pair[1], results)
 
     # Subscriptions over graphql-transport-ws.

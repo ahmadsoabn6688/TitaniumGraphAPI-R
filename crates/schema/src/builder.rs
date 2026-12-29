@@ -13,12 +13,13 @@ use gqlgate_catalog::{Catalog, Table};
 use gqlgate_config::{self as config, Config, MUTATION_RESPONSE_SHARED, ROOT_FIELD_KINDS, quote};
 use gqlgate_db::{Db, DbError};
 use gqlgate_graphql::{
-    EnumDef, EnumValueDef, FieldDef, Fields, InputObjectDef, InputValueDef, InterfaceDef, ObjectDef, Resolver, Schema,
-    SchemaDef, TypeDef, TypeRef, Value,
+    EnumDef, EnumValueDef, FieldDef, Fields, InputObjectDef, InputValueDef, InterfaceDef, ObjectDef, Resolved,
+    Resolver, Schema, SchemaDef, TypeDef, TypeRef, Value,
 };
 use gqlgate_rbac::{Access, Filter, OpAccess, TableAccess};
 
 use crate::aggregate::{aggregate_field, aggregate_types, count_scalar, rel_aggregate_field};
+use crate::errors::hook_error;
 use crate::filter::{
     FilterChecks, bool_exp_types, check_query, compile_custom_ops, resolve_filter_ops, validate_custom_ops,
     validate_role_filter,
@@ -503,6 +504,7 @@ fn order_by_type(ti: &TableInfo) -> TypeDef {
         name: ti.order_by_name(),
         description: Some("Sort spec; use one column per entry for multi-key ordering.".into()),
         fields: columns.map(|c| (ti.field_of(&c.name), direction())).collect(),
+        ..Default::default()
     })
 }
 
@@ -665,9 +667,30 @@ fn add_custom_fields(
                 "custom field replaces the generated unique-key field of the same name"
             );
         }
-        fields.insert(name, cf.field.clone());
+        fields.insert(name, hook_field(cf.field.clone()));
     }
     Ok(())
+}
+
+/// A field from hooks/: its errors without a code of their own get
+/// `hook_error`, so every error a client sees has one.
+fn hook_field(mut field: FieldDef) -> FieldDef {
+    let Resolver::Fn(run) = field.resolver else { return field };
+    field.resolver = Resolver::new(move |p| match run(p) {
+        Resolved::Ready(result) => Resolved::Ready(result.map_err(hook_error)),
+        Resolved::Deferred(result) => Resolved::defer(async move { result.await.map_err(hook_error) }),
+    });
+    field
+}
+
+/// [`hook_field`] for every field of a type from hooks/.
+fn hook_type(t: TypeDef) -> TypeDef {
+    let hook_fields = |fields: Fields| fields.into_iter().map(|(n, f)| (n, hook_field(f))).collect();
+    match t {
+        TypeDef::Object(o) => TypeDef::Object(ObjectDef { fields: hook_fields(o.fields), ..o }),
+        TypeDef::Interface(i) => TypeDef::Interface(InterfaceDef { fields: hook_fields(i.fields), ..i }),
+        t => t,
+    }
 }
 
 /// Adds the types the role's custom and object fields bring along. One that
@@ -704,7 +727,7 @@ fn add_custom_types(rv: &RoleView, def: &mut SchemaDef) -> Result<(), String> {
         added.push(t.clone());
     }
     for t in added {
-        def.add(t);
+        def.add(hook_type(t));
     }
     Ok(())
 }

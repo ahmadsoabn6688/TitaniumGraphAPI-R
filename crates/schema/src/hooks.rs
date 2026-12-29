@@ -10,6 +10,8 @@ use futures::future::BoxFuture;
 use gqlgate_db::{Db, Tx};
 use gqlgate_graphql::{Args, ExecContext, FieldDef, FieldError, Map, Row, TypeDef, TypeRef, Value};
 
+use crate::errors::hook_error;
+
 /// A write operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MutationOp {
@@ -201,7 +203,7 @@ impl Hooks {
 async fn run(set: &HookMap, ev: &MutationEvent<'_>) -> Result<(), FieldError> {
     for table in ["*", ev.table] {
         for h in set.get(&(table.to_string(), ev.op)).into_iter().flatten() {
-            h.run(ev).await?;
+            h.run(ev).await.map_err(hook_error)?;
         }
     }
     Ok(())

@@ -21,7 +21,9 @@ pub mod scalars;
 pub mod schema;
 pub mod validation;
 
-pub use error::{FieldError, GqlError, Location, PathSegment};
+pub use error::{
+    CODE_INTERNAL_ERROR, CODE_PARSE_FAILED, CODE_VALIDATION_FAILED, FieldError, GqlError, Location, PathSegment,
+};
 pub use exec::{
     ExecContext, ExecParams, FieldResult, ResolveInfo, ResolveParams, Resolved, Resolver, Response, execute,
 };

@@ -539,3 +539,18 @@ async fn test_subscription_origin_check() {
     let m = ws.read(WAIT).await;
     assert_eq!(m.typ, "connection_ack", "allowed origin: {m:?}");
 }
+
+/// A live query's filter condition whose variable was not sent is an error,
+/// as in a query: it is not left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_subscription_unsent_filter_variable() {
+    let Some(env) = Env::new(subs_setup("")).await else { return };
+    let ws = env.dial_ws(auth_payload(&env.token("admin", 4))).await;
+    let q = "subscription($id: BigInt) { posts_aggregate(where: {id: {_eq: $id}}) { count } }";
+    ws.subscribe("s", q, json!({})).await;
+    let r = ws.next("s", WAIT).await.result();
+    let r = r.must_fail("where.id._eq: variable $id was not provided; send it or remove the condition");
+    want_code(&r, "invalid_filter");
+    ws.subscribe("sent", q, json!({"id": 1})).await;
+    want_count(&ws, "sent", 1).await;
+}
