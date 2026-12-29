@@ -33,14 +33,14 @@ RUN rm -rf example gqlgate.yaml \
 FROM base AS build
 COPY --from=manifests /src .
 RUN --mount=type=cache,id=gqlgate-cargo,target=/usr/local/cargo/registry \
-    cargo build --release -p gqlgate-cmd
+    cargo build --release --locked -p gqlgate-cmd
 COPY crates crates
 RUN --mount=type=cache,id=gqlgate-cargo,target=/usr/local/cargo/registry \
-    find crates -type f -exec touch {} + && cargo build --release -p gqlgate-cmd
+    find crates -type f -exec touch {} + && cargo build --release --locked -p gqlgate-cmd
 COPY hooks hooks
 COPY cmd cmd
 RUN --mount=type=cache,id=gqlgate-cargo,target=/usr/local/cargo/registry \
-    find hooks cmd -type f -exec touch {} + && cargo build --release -p gqlgate-cmd
+    find hooks cmd -type f -exec touch {} + && cargo build --release --locked -p gqlgate-cmd
 
 # glibc, CA certificates and nothing else: no shell, no package manager.
 FROM gcr.io/distroless/cc-debian12:nonroot

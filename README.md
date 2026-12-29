@@ -10,6 +10,16 @@ drop-in replacement: the same config file, the same GraphQL schema, the same
 HTTP and WebSocket behaviour. What does differ is listed in
 [Differences from the Go version](#differences-from-the-go-version).
 
+**Guides**, written so a developer or an AI agent can follow them step by step:
+
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): deploying with Docker Compose,
+  plain Docker or Kubernetes, against the demo or your own TiDB, plus
+  operations, troubleshooting and a production checklist.
+- [docs/API-GUIDE.md](docs/API-GUIDE.md): for frontend developers. Which query
+  or mutation to use for each UI task (lists, pages, filters, lookups,
+  aggregates, bulk inserts, updates and deletes, subscriptions), errors,
+  nulls, and client code for fetch, Apollo, urql and graphql-ws.
+
 It is built for TiDB: collection reads use keyset cursor pagination on the
 clustered primary key (a range scan without a sort), and it uses TiDB's
 `APPROX_COUNT_DISTINCT`, `AUTO_RANDOM` keys and `VECTOR` distance functions.
@@ -2485,8 +2495,8 @@ reason).
   `VECTOR` columns for similarity search.
 - Schema is introspected once at startup (or on hot reload); restart after DDL
   changes that aren't picked up by a reload.
-- GraphiQL loads its JS/CSS (and the `graphql-ws` client it uses for
-  subscriptions) from unpkg.com (needs internet in dev).
+- GraphiQL loads its code (GraphiQL 6, React and the `graphql-ws` client it
+  uses for subscriptions) from esm.sh, so it needs internet access in dev.
 - Relationship filters nest at most 8 levels; custom operators take a single
   scalar argument (no list arguments).
 - A role's select filter that doesn't resolve against its own table (see RBAC

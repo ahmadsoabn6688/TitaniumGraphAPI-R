@@ -2,99 +2,523 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>GQL Gate</title>
   <style>
     body { margin: 0; }
-    #graphiql { height: 100vh; }
+    #graphiql { height: 100dvh; }
+    .gg-loading {
+      height: 100%; display: flex; align-items: center; justify-content: center;
+      padding: 0 16px; text-align: center; color-scheme: light dark;
+      background: Canvas; color: CanvasText; font: 14px/1.5 system-ui, sans-serif;
+    }
+    .gg-panel { display: flex; flex-direction: column; gap: 14px; padding: 8px 12px 16px; font-size: 13px; line-height: 1.45; }
+    .gg-panel h3 { margin: 0; font-size: 13px; font-weight: 600; }
+    .gg-muted { opacity: 0.7; }
+    .gg-error { color: #d14343; }
+    .gg-role { font-weight: 600; }
+    .gg-form { display: flex; flex-direction: column; gap: 6px; }
+    .gg-form label { display: flex; flex-direction: column; gap: 2px; }
+    .gg-panel input {
+      font: inherit; color: inherit; background: transparent; padding: 5px 7px;
+      border: 1px solid color-mix(in oklab, currentColor 25%, transparent); border-radius: 5px;
+    }
+    .gg-panel button {
+      font: inherit; color: inherit; cursor: pointer; text-align: left; padding: 5px 8px;
+      background: color-mix(in oklab, currentColor 6%, transparent);
+      border: 1px solid color-mix(in oklab, currentColor 18%, transparent); border-radius: 5px;
+    }
+    .gg-panel button:hover { background: color-mix(in oklab, currentColor 12%, transparent); }
+    .gg-panel details summary { cursor: pointer; font-weight: 600; padding: 3px 0; }
+    .gg-examples { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 8px; }
+    .gg-example small { display: block; opacity: 0.7; white-space: normal; }
+    .gg-kind { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.65; margin-right: 6px; }
+    .gg-footer { font-size: 12px; padding: 4px 8px; display: flex; gap: 8px; flex-wrap: wrap; }
   </style>
-  <link rel="stylesheet" href="https://unpkg.com/graphiql@3/graphiql.min.css" />
+  <link rel="stylesheet" href="https://esm.sh/graphiql@6.1.2/dist/style.css" />
+  <!-- Exact versions, so the page cannot change under a deployed gateway.
+       `external` makes every package share one React, one graphql and one
+       @graphiql/react (GraphiQL's hooks only work from the same instance). -->
+  <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@19.3.1",
+        "react/": "https://esm.sh/react@19.3.1/",
+        "react-dom": "https://esm.sh/react-dom@19.3.1",
+        "react-dom/": "https://esm.sh/react-dom@19.3.1/",
+        "graphiql": "https://esm.sh/graphiql@6.1.2?standalone&external=react,react-dom,@graphiql/react,graphql",
+        "graphiql/": "https://esm.sh/graphiql@6.1.2/",
+        "graphiql/setup-workers/esm.sh": "https://esm.sh/graphiql@6.1.2/setup-workers/esm.sh?deps=@graphiql/react@1.3.0",
+        "@graphiql/react": "https://esm.sh/@graphiql/react@1.3.0?standalone&external=react,react-dom,graphql,@graphiql/toolkit,@emotion/is-prop-valid",
+        "@graphiql/toolkit": "https://esm.sh/@graphiql/toolkit@1.2.0?standalone&external=graphql",
+        "graphql": "https://esm.sh/graphql@17.2.0",
+        "graphql-ws": "https://esm.sh/graphql-ws@6.5.0/client",
+        "@emotion/is-prop-valid": "data:text/javascript,"
+      }
+    }
+  </script>
 </head>
 <body>
-  <div id="graphiql">Loading GraphiQL…</div>
-  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-  <script crossorigin src="https://unpkg.com/graphiql@3/graphiql.min.js"></script>
-  <script crossorigin src="https://unpkg.com/graphql-ws@5.16.0/umd/graphql-ws.min.js"></script>
+  <div id="graphiql"><div class="gg-loading" id="gg-loading">Loading GraphiQL…</div></div>
   <script>
-    const url = window.location.pathname;
-    const root = ReactDOM.createRoot(document.getElementById('graphiql'));
+    // GraphiQL comes from esm.sh. Without internet access the page would stay
+    // on "Loading" for ever, so say what is wrong instead.
+    setTimeout(function () {
+      var el = document.getElementById('gg-loading');
+      if (el) el.textContent = 'GraphiQL could not load its scripts from esm.sh (this page needs internet access). ' +
+        'The API itself works: POST GraphQL requests to ' + location.pathname + '.';
+    }, 20000);
+  </script>
+  <script type="module">
+    import React from 'react';
+    import ReactDOM from 'react-dom/client';
+    import { GraphiQL, DEFAULT_PLUGINS } from 'graphiql';
+    import { useGraphiQL, useGraphiQLActions, RootTypeIcon } from '@graphiql/react';
+    import { createTransport } from '@graphiql/toolkit';
+    import { createClient } from 'graphql-ws';
+    import {
+      getNamedType, isNonNullType, isListType, isLeafType, isEnumType,
+      isObjectType, isInterfaceType, isUnionType, isInputObjectType,
+    } from 'graphql';
+    import 'graphiql/setup-workers/esm.sh';
 
-    // gqlgate serves a different schema per role, so what Docs and
-    // autocomplete show depends on the Authorization header. GraphiQL only
-    // introspects on page load (or when its fetcher changes), so a token
-    // pasted into the Headers tab used to leave Docs stuck on the anonymous
-    // schema. Hand GraphiQL a fresh fetcher whenever the Authorization header
-    // changes; that re-runs introspection with the new token.
-    let lastAuth = '';
-    let debounce;
+    const h = React.createElement;
+    const url = location.pathname;
+    const DEFAULT_HEADERS = '{}';
 
-    // Subscriptions run over WebSocket (graphql-transport-ws) on the same
-    // path. Browsers cannot set headers on a WebSocket, so the Headers tab
-    // travels in the connection_init payload instead; a socket opens lazily
-    // with the first subscription and closes after the last one.
-    const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + url;
-    let wsHeaders = {};
-    let wsClient = null;
+    // What the page needs from GraphiQL outside React: set by <Session>.
+    const api = { headerEditor: null, queryEditor: null, variableEditor: null, actions: null };
 
-    // Returns the parsed headers, or null while the headers text is not
-    // valid JSON (the user is mid-edit).
-    function headersFrom(headersText) {
+    // The request headers of the active tab, or null while they are not
+    // valid JSON (the user is mid-edit). The Headers editor accepts JSON with
+    // comments and trailing commas, as GraphiQL itself does when it sends them.
+    function parseHeaders(text) {
+      const json = (text || '').replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\/|,(?=\s*[}\]])/g, (m, string) => string ?? '');
       try {
-        const headers = JSON.parse(headersText || '{}');
-        return headers && typeof headers === 'object' ? headers : null;
+        const value = JSON.parse(json.trim() ? json : '{}');
+        return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
       } catch {
         return null;
       }
     }
-
-    // Returns the Authorization value ('' when absent), or null while the
-    // headers text is not valid JSON.
-    function authFrom(headersText) {
-      const headers = headersFrom(headersText);
-      if (headers === null) return null;
-      const key = Object.keys(headers).find(k => k.toLowerCase() === 'authorization');
-      return key ? String(headers[key]).trim() : '';
+    function activeHeaders() {
+      return parseHeaders(api.headerEditor ? api.headerEditor.getValue() : '') || {};
     }
 
-    function onEditHeaders(text) {
-      clearTimeout(debounce);
-      debounce = setTimeout(() => {
-        const headers = headersFrom(text);
-        if (headers !== null) wsHeaders = headers;
-        const auth = authFrom(text);
-        if (auth === null || auth === lastAuth) return;
-        lastAuth = auth;
-        render(auth ? { Authorization: auth } : {});
-      }, 500);
+    // Subscriptions run over WebSocket (graphql-transport-ws) on the same
+    // path. Browsers cannot set headers on a WebSocket, so the tab's headers
+    // travel in the connection_init payload: one lazy client per set of
+    // headers, so tabs signed in as different roles each get their own socket.
+    const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + url;
+    const wsClients = new Map();
+    const subscriptionClient = {
+      iterate(request) {
+        const headers = activeHeaders();
+        const key = JSON.stringify(headers);
+        let client = wsClients.get(key);
+        if (!client) {
+          client = createClient({ url: wsUrl, connectionParams: headers });
+          wsClients.set(key, client);
+        }
+        return client.iterate(request);
+      },
+    };
+
+    // The gateway answers POST only; listing it skips the OPTIONS discovery.
+    const transport = createTransport({ url, supportedMethods: ['POST'], subscriptionClient });
+
+    // One request outside the editors. `send` answers with a promise or, for
+    // incremental delivery, an async iterable whose first event is the result.
+    async function run(query, variables, headers) {
+      const sent = transport.send({ query, variables, headers });
+      let response;
+      if (sent && typeof sent[Symbol.asyncIterator] === 'function') {
+        const events = sent[Symbol.asyncIterator]();
+        response = (await events.next()).value;
+        await events.return?.();
+      } else {
+        response = await sent;
+      }
+      const body = response && (Array.isArray(response.body) ? response.body[0] : response.body);
+      if (body?.errors?.length) throw new Error(body.errors.map(e => e.message).join('; '));
+      if (!body?.data) throw new Error('no data in the response' + (response?.status ? ' (HTTP ' + response.status + ')' : ''));
+      return body.data;
     }
 
-    function render(headers) {
-      if (wsClient) wsClient.dispose();
-      wsClient = window.graphqlWs
-        ? graphqlWs.createClient({ url: wsUrl, connectionParams: () => wsHeaders })
-        : null;
-      root.render(React.createElement(GraphiQL, {
-        fetcher: GraphiQL.createFetcher(wsClient ? { url, headers, wsClient } : { url, headers }),
-        onEditHeaders,
+    // A tiny store for the role the active tab's headers authorize, shared by
+    // the footer and the panel.
+    const roleStore = {
+      value: { role: null, error: null },
+      listeners: new Set(),
+      set(value) { roleStore.value = value; roleStore.listeners.forEach(l => l()); },
+      subscribe(listener) { roleStore.listeners.add(listener); return () => roleStore.listeners.delete(listener); },
+      get() { return roleStore.value; },
+    };
+    const useRole = () => React.useSyncExternalStore(roleStore.subscribe, roleStore.get);
+
+    // ---- Examples: one ready-to-run operation per root field --------------
+
+    const WRAPPER_SUFFIXES = ['_connection', '_aggregate_result', '_mutation_response'];
+    const PREFERRED = ['nodes', 'returning', 'affected_rows', 'page_info', 'total_count', 'count', 'sum', 'avg', 'max', 'min'];
+
+    // The table a root field belongs to: its row type, with the gateway's
+    // wrapper suffixes taken off.
+    function groupOf(field) {
+      const type = getNamedType(field.type);
+      if (isLeafType(type)) return 'Other';
+      for (const suffix of WRAPPER_SUFFIXES) if (type.name.endsWith(suffix)) return type.name.slice(0, -suffix.length);
+      return type.name;
+    }
+    const isWrapper = type => WRAPPER_SUFFIXES.some(s => type.name.endsWith(s)) || type.name.endsWith('_fields') || type.name === 'page_info';
+    const callable = field => !field.args.some(a => isNonNullType(a.type) && a.defaultValue === undefined);
+    const leaves = type => Object.values(type.getFields()).filter(f => isLeafType(getNamedType(f.type)) && callable(f));
+    const objects = type => Object.values(type.getFields()).filter(f => !isLeafType(getNamedType(f.type)) && callable(f));
+
+    // A selection set that shows the shape of the result: a row's columns and
+    // one to-one relationship; for a wrapper (connection, aggregate, mutation
+    // response), its counts and the rows inside it.
+    function selection(type, depth, pad) {
+      if (isUnionType(type)) return [pad + '__typename'];
+      const lines = [];
+      if (isWrapper(type)) {
+        leaves(type).slice(0, 8).forEach(f => lines.push(pad + f.name));
+        const rank = f => (PREFERRED.indexOf(f.name) + 1 || 99);
+        objects(type).sort((a, b) => rank(a) - rank(b)).slice(0, 3).forEach(f => {
+          if (depth < 4) lines.push(pad + f.name + ' {', ...selection(getNamedType(f.type), depth + 1, pad + '  '), pad + '}');
+        });
+      } else {
+        leaves(type).slice(0, 12).forEach(f => lines.push(pad + f.name));
+        const relation = depth <= 1 && objects(type).find(f => !isListType(isNonNullType(f.type) ? f.type.ofType : f.type));
+        const target = relation && getNamedType(relation.type);
+        if (target && (isObjectType(target) || isInterfaceType(target)) && leaves(target).length) {
+          lines.push(pad + relation.name + ' {', ...leaves(target).slice(0, 5).map(f => pad + '  ' + f.name), pad + '}');
+        }
+      }
+      return lines.length ? lines : [pad + '__typename'];
+    }
+
+    function sampleLeaf(type, name) {
+      if (isEnumType(type)) return type.getValues()[0]?.name ?? null;
+      switch (type.name) {
+        case 'Int': case 'BigInt': return 1;
+        case 'ID': return '1';
+        case 'Float': case 'Decimal': return 1.5;
+        case 'Boolean': return true;
+        case 'Date': return '2026-01-01';
+        case 'DateTime': case 'Timestamp': return '2026-01-01T00:00:00Z';
+        case 'Time': return '12:00:00';
+        case 'JSON': return {};
+        case 'Vector': return '[0.1,0.2,0.3]';
+        default: return /mail/i.test(name) ? 'someone@example.com' : 'example';
+      }
+    }
+
+    // A value for any input type: required fields only for input objects,
+    // plus `extra` optional leaf fields (to show what a row looks like).
+    function sample(type, name, extra = 0, depth = 0) {
+      if (isNonNullType(type)) return sample(type.ofType, name, extra, depth);
+      if (isListType(type)) return [sample(type.ofType, name, extra, depth)];
+      if (isLeafType(type)) return sampleLeaf(type, name);
+      if (!isInputObjectType(type) || depth > 3) return {};
+      const out = {};
+      const fields = Object.values(type.getFields());
+      for (const f of fields) {
+        if (isNonNullType(f.type) && f.defaultValue === undefined) out[f.name] = sample(f.type, f.name, 0, depth + 1);
+      }
+      for (const f of fields) {
+        if (extra <= 0) break;
+        if (f.name in out || f.name === 'id' || !isLeafType(getNamedType(f.type))) continue;
+        out[f.name] = sample(f.type, f.name);
+        extra--;
+      }
+      return out;
+    }
+
+    // A filter on one column of a <table>_bool_exp: the key if there is one.
+    function sampleWhere(type, many) {
+      const named = getNamedType(type);
+      if (!isInputObjectType(named)) return {};
+      const columns = Object.values(named.getFields()).filter(f => {
+        const t = getNamedType(f.type);
+        return isInputObjectType(t) && '_eq' in t.getFields();
+      });
+      const column = columns.find(f => f.name === 'id') || columns[0];
+      if (!column) return {};
+      const ops = getNamedType(column.type).getFields();
+      const value = sampleLeaf(getNamedType(ops._eq.type), column.name);
+      if (many && ops._in) return { [column.name]: { _in: [value, typeof value === 'number' ? value + 1 : value] } };
+      if (!many && ops._ilike && typeof value === 'string') return { [column.name]: { _ilike: '%' + value + '%' } };
+      return { [column.name]: { _eq: value } };
+    }
+
+    function sampleSet(type) {
+      const named = getNamedType(type);
+      if (!isInputObjectType(named)) return {};
+      const fields = Object.values(named.getFields()).filter(f => isLeafType(getNamedType(f.type)) && f.name !== 'id' && !f.name.endsWith('_id'));
+      const field = fields.find(f => getNamedType(f.type).name === 'String') || fields[0];
+      return field ? { [field.name]: sampleLeaf(getNamedType(field.type), field.name) } : {};
+    }
+
+    function example(kind, field) {
+      const isWrite = kind === 'mutation';
+      const bulk = isWrite && /^(update|delete)_/.test(field.name) && field.args.some(a => a.name === 'where');
+      const variables = {};
+      const optional = [];
+      for (const arg of field.args) {
+        // The variable is declared with the argument's own type, so a
+        // non-null one needs a value even when the argument has a default.
+        const required = isNonNullType(arg.type);
+        if (arg.name === 'where' && required) variables.where = sampleWhere(arg.type, bulk);
+        else if (arg.name === '_set') variables._set = sampleSet(arg.type);
+        else if (arg.name === 'objects') variables.objects = [0, 1].map(() => sample(getNamedType(arg.type), arg.name, 3));
+        else if (arg.name === 'object') variables.object = sample(arg.type, arg.name, 3);
+        else if (!isWrite && (arg.name === 'first' || arg.name === 'limit')) variables[arg.name] = 10;
+        else if (required) variables[arg.name] = sample(arg.type, arg.name);
+        else optional.push(arg);
+      }
+      const comments = [];
+      if (field.description) comments.push(...field.description.split('\n').filter(Boolean).map(l => '# ' + l));
+      if (bulk) comments.push('# Bulk: changes every row `where` matches (affected_rows says how many).', '# Run the same `where` in a query first to see which rows those are.');
+      const where = optional.find(a => a.name === 'where');
+      if (where) comments.push('# Filter with: "where": ' + JSON.stringify(sampleWhere(where.type, false)) + '   (_and/_or/_not combine filters)');
+      if (optional.length) comments.push('# Optional variables: ' + optional.map(a => a.name + ' (' + String(a.type) + ')').join(', '));
+      const defs = field.args.map(a => '$' + a.name + ': ' + String(a.type)).join(', ');
+      const call = field.args.length ? '(' + field.args.map(a => a.name + ': $' + a.name).join(', ') + ')' : '';
+      const type = getNamedType(field.type);
+      const body = isLeafType(type)
+        ? ['  ' + field.name + call]
+        : ['  ' + field.name + call + ' {', ...selection(type, 0, '    '), '  }'];
+      const query = [...comments, kind + ' ' + field.name + (defs ? '(' + defs + ')' : '') + ' {', ...body, '}', ''].join('\n');
+      return { query, variables: JSON.stringify(variables, null, 2) };
+    }
+
+    function examplesOf(schema) {
+      const groups = new Map();
+      const roots = [['query', schema.getQueryType()], ['subscription', schema.getSubscriptionType()], ['mutation', schema.getMutationType()]];
+      for (const [kind, root] of roots) {
+        if (!root) continue;
+        for (const field of Object.values(root.getFields())) {
+          if (field.name.startsWith('__')) continue;
+          const group = groupOf(field);
+          if (!groups.has(group)) groups.set(group, []);
+          groups.get(group).push({ kind, field });
+        }
+      }
+      return [...groups.entries()].sort(([a], [b]) => (a === 'Other') - (b === 'Other') || a.localeCompare(b));
+    }
+
+    // Opens an operation in a new tab, signed in like the current one.
+    function openTab({ query, variables }) {
+      const headers = api.headerEditor ? api.headerEditor.getValue() : DEFAULT_HEADERS;
+      api.actions.addTab();
+      api.queryEditor?.setValue(query);
+      api.variableEditor?.setValue(variables);
+      api.headerEditor?.setValue(headers);
+      if (variables !== '{}') showVariables();
+    }
+
+    // GraphiQL keeps the Variables/Headers choice in component state with no
+    // API, so press its Variables switch (a no-op if the markup changes).
+    function showVariables() {
+      const tools = document.querySelector('section[aria-label="Variables and Headers"]');
+      const option = tools && [...tools.querySelectorAll('label, button')].find(e => e.textContent.trim() === 'Variables');
+      option?.click();
+    }
+
+    // ---- Sign-in: forms for the token-issuing mutations a hook adds --------
+
+    const SIGN_IN = /^(sign_?in|sign_?up|log_?in|register)$/i;
+
+    function setToken(token) {
+      const headers = activeHeaders();
+      for (const key of Object.keys(headers)) if (key.toLowerCase() === 'authorization') delete headers[key];
+      headers.Authorization = 'Bearer ' + token;
+      api.headerEditor?.setValue(JSON.stringify(headers, null, 2));
+    }
+
+    function TokenForm({ field }) {
+      const args = [...field.args].sort((a, b) => /password/i.test(a.name) - /password/i.test(b.name));
+      const [values, setValues] = React.useState({});
+      const [status, setStatus] = React.useState(null);
+      async function submit(event) {
+        event.preventDefault();
+        const defs = args.map(a => '$' + a.name + ': ' + String(a.type)).join(', ');
+        const call = args.map(a => a.name + ': $' + a.name).join(', ');
+        const variables = {};
+        for (const a of args) if (values[a.name]) variables[a.name] = values[a.name];
+        setStatus({ busy: true });
+        try {
+          // Sent without the tab's headers: signing in starts from no role.
+          const data = await run('mutation(' + defs + ') { ' + field.name + '(' + call + ') }', variables, {});
+          const token = data[field.name];
+          if (typeof token !== 'string' || !token) throw new Error(field.name + ' did not return a token');
+          setToken(token);
+          setStatus({ ok: 'Signed in. The token is in the Headers tab.' });
+        } catch (e) {
+          setStatus({ error: e.message });
+        }
+      }
+      return h('form', { className: 'gg-form', onSubmit: submit },
+        field.description && h('span', { className: 'gg-muted' }, field.description),
+        ...args.map(a => h('label', { key: a.name },
+          h('span', null, a.name + (isNonNullType(a.type) ? ' *' : '')),
+          h('input', {
+            type: /password/i.test(a.name) ? 'password' : 'text',
+            name: a.name, required: isNonNullType(a.type),
+            autoComplete: /password/i.test(a.name) ? 'current-password' : 'off',
+            value: values[a.name] || '',
+            onChange: e => setValues({ ...values, [a.name]: e.target.value }),
+          }))),
+        h('button', { type: 'submit', disabled: !!status?.busy }, field.name),
+        status?.ok && h('span', null, status.ok),
+        status?.error && h('span', { className: 'gg-error' }, status.error));
+    }
+
+    // ---- The panel ----------------------------------------------------------
+
+    function RoleLine() {
+      const { role, error } = useRole();
+      if (error) return h('div', { className: 'gg-error' }, error);
+      return h('div', null, 'Role: ', h('span', { className: 'gg-role' }, role ?? '…'),
+        h('div', { className: 'gg-muted' }, 'Docs, autocomplete, the Query Builder and the examples show what this role can use.'));
+    }
+
+    function Panel() {
+      const schema = useGraphiQL(s => s.schema);
+      const fetchError = useGraphiQL(s => s.fetchError);
+      const [filter, setFilter] = React.useState('');
+      const groups = React.useMemo(() => (schema ? examplesOf(schema) : []), [schema]);
+      const mutation = schema?.getMutationType();
+      const tokenFields = mutation
+        ? Object.values(mutation.getFields()).filter(f => SIGN_IN.test(f.name) && getNamedType(f.type).name === 'String')
+        : [];
+      const needle = filter.trim().toLowerCase();
+      return h('div', { className: 'gg-panel' },
+        h('h3', null, 'GQL Gate'),
+        h(RoleLine),
+        h('div', { className: 'gg-muted' },
+          'Sign in below, or put {"Authorization": "Bearer <token>"} in the Headers tab. Each tab keeps its own headers, so tabs can run as different roles.'),
+        ...tokenFields.map(f => h('details', { key: f.name, open: /in$/i.test(f.name) },
+          h('summary', null, f.name), h(TokenForm, { field: f }))),
+        h('h3', null, 'Examples'),
+        h('div', { className: 'gg-muted' }, 'A ready-to-run operation for every root field of this role. Click one to open it in a new tab, then run it with Ctrl+Enter.'),
+        h('input', { type: 'search', placeholder: 'Filter: posts, insert, aggregate…', value: filter, onChange: e => setFilter(e.target.value) }),
+        fetchError && h('div', { className: 'gg-error' }, fetchError),
+        !schema && !fetchError && h('div', { className: 'gg-muted' }, 'Loading the schema…'),
+        ...groups.map(([group, items]) => {
+          const shown = items.filter(({ field }) => !needle || field.name.toLowerCase().includes(needle) || group.toLowerCase().includes(needle));
+          if (!shown.length) return null;
+          return h('details', { key: group, open: !!needle || groups.length <= 3 },
+            h('summary', null, group + ' (' + shown.length + ')'),
+            h('div', { className: 'gg-examples' }, ...shown.map(({ kind, field }) =>
+              h('button', { key: kind + field.name, className: 'gg-example', title: 'Open in a new tab', onClick: () => openTab(example(kind, field)) },
+                h('span', { className: 'gg-kind' }, kind), field.name,
+                field.description && h('small', null, field.description.split('\n')[0])))));
+        }));
+    }
+
+    const GQLGATE_PLUGIN = { title: 'GQL Gate: sign in and examples', icon: RootTypeIcon, content: Panel };
+
+    // ---- Session: re-introspect whenever the active tab's headers change ---
+    //
+    // The gateway serves a different schema per role, but GraphiQL only
+    // introspects on load. Watching the headers editor (edits and tab
+    // switches both change it) keeps Docs and autocomplete on the right role.
+
+    function Session() {
+      const headerEditor = useGraphiQL(s => s.headerEditor);
+      api.queryEditor = useGraphiQL(s => s.queryEditor);
+      api.variableEditor = useGraphiQL(s => s.variableEditor);
+      api.headerEditor = headerEditor;
+      api.actions = useGraphiQLActions();
+      const tabs = useGraphiQL(s => s.tabs);
+      const active = useGraphiQL(s => s.activeTabIndex);
+      const previous = React.useRef(null);
+
+      // A tab opened with "+" starts with the default headers: give it the
+      // headers of the tab it was opened from instead.
+      React.useEffect(() => {
+        const before = previous.current;
+        previous.current = { length: tabs.length, active };
+        if (!before || !headerEditor || tabs.length <= before.length || active !== tabs.length - 1) return;
+        const from = tabs[before.active]?.headers;
+        const current = headerEditor.getValue().trim();
+        if (from && from.trim() !== DEFAULT_HEADERS && (!current || current === DEFAULT_HEADERS)) headerEditor.setValue(from);
+      }, [tabs.length, active, headerEditor]);
+
+      React.useEffect(() => {
+        if (!headerEditor) return;
+        let last = null;
+        let timer;
+        const check = async () => {
+          const headers = parseHeaders(headerEditor.getValue());
+          if (!headers) {
+            last = null;
+            roleStore.set({ role: null, error: 'the Headers tab is not a valid JSON object' });
+            return;
+          }
+          const key = JSON.stringify(headers);
+          if (key === last) return;
+          // The first introspection may have run before this editor existed
+          // (without the saved headers), so introspect again unless there
+          // are no headers at all.
+          if (last !== null || Object.keys(headers).length) api.actions.introspect();
+          last = key;
+          try {
+            const data = await run('{ _role }', undefined, headers);
+            if (last === key) roleStore.set({ role: data._role, error: null });
+          } catch (e) {
+            if (last === key) roleStore.set({ role: null, error: 'Not authorized: ' + e.message });
+          }
+        };
+        check();
+        const subscription = headerEditor.onDidChangeModelContent(() => {
+          clearTimeout(timer);
+          timer = setTimeout(check, 400);
+        });
+        return () => { clearTimeout(timer); subscription.dispose(); };
+      }, [headerEditor]);
+
+      const { role, error } = useRole();
+      return h('div', { className: 'gg-footer' },
+        error ? h('span', { className: 'gg-error' }, error)
+              : h('span', null, 'Role: ', h('b', null, role ?? '…')),
+        h('span', { className: 'gg-muted' }, 'Docs and autocomplete follow the Headers tab.'));
+    }
+
+    const WELCOME = [
+      '# GQL Gate: GraphQL over your TiDB tables, one schema per role.',
+      '#',
+      '# 1. Sign in. Open the GQL Gate panel on the left (it is open now) and use',
+      '#    its sign-in form if your gateway has one, or put',
+      '#      {"Authorization": "Bearer <token>"}',
+      '#    in the Headers tab below. Docs, autocomplete, the Query Builder and',
+      '#    the examples reload for that role.',
+      '# 2. Examples. The same panel lists a ready-to-run operation for every',
+      '#    root field your role can use: pages, lookups, aggregates, bulk',
+      '#    inserts, updates and deletes, subscriptions. Click one to open it',
+      '#    in a new tab with its variables filled in.',
+      '# 3. Run with Ctrl+Enter (Cmd+Enter on a Mac). Docs is the book icon.',
+      '',
+      'query {',
+      '  _role',
+      '}',
+      '',
+    ].join('\n');
+
+    ReactDOM.createRoot(document.getElementById('graphiql')).render(
+      h(GraphiQL, {
+        transport,
+        brand: 'GQL Gate',
+        plugins: [GQLGATE_PLUGIN, ...DEFAULT_PLUGINS],
+        visiblePlugin: GQLGATE_PLUGIN,
+        defaultQuery: WELCOME,
+        defaultHeaders: DEFAULT_HEADERS,
         defaultEditorToolsVisibility: 'headers',
-        // Empty (valid JSON) so Docs/introspection and anonymous-role queries
-        // work immediately. Add {"Authorization":"Bearer <jwt>"} once you have
-        // a token (see the query comment).
-        defaultHeaders: '{}',
-        defaultQuery:
-          '# gqlgate — auto-generated GraphQL over your database schema.\n' +
-          '#\n' +
-          '# You are the anonymous role until you add an Authorization header.\n' +
-          '# Get a token without leaving here (if a signup/signin hook exists):\n' +
-          '#   mutation { signup(username: "alice", password: "password123") }\n' +
-          '# then put   { "Authorization": "Bearer <token>" }   in the Headers tab.\n' +
-          '# Docs refresh automatically to show exactly what that role can access.\n' +
-          '\n' +
-          'query {\n  _role\n}\n',
-      }));
-    }
-
-    render({});
+        // Development only (server.graphiql): keep the token across reloads.
+        shouldPersistHeaders: true,
+        showPersistHeadersSettings: true,
+      }, h(GraphiQL.Footer, null, h(Session))));
   </script>
 </body>
 </html>

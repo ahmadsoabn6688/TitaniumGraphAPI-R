@@ -1,0 +1,42 @@
+# Lets traffic reach gqlgate only from the ingress controller, and lets
+# gqlgate reach only DNS and TiDB. It takes effect only on clusters whose
+# network plugin enforces NetworkPolicy (Calico, Cilium, most managed
+# clusters); elsewhere it is ignored.
+#
+# Adjust before applying:
+# - the ingress controller's namespace (ingress-nginx here);
+# - the TiDB port, or narrow the TiDB rule to its namespace or CIDR.
+# Kubelet health probes are not affected on common network plugins.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gqlgate
+  labels:
+    app.kubernetes.io/name: gqlgate
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gqlgate
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - port: 8080
+          protocol: TCP
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # TiDB, wherever it runs (in or outside the cluster).
+    - ports:
+        - port: 4000
+          protocol: TCP
