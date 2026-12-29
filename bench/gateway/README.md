@@ -43,9 +43,9 @@ Queries over 100k unindexed rows run at what TiDB delivers. The gateway spends l
 
 | | Rust | Go |
 |---|---:|---:|
-| gateway binary | 14.9 MB (17.7 MB before fat LTO) | 13.4 MB |
+| gateway binary | 15.0 MB (17.7 MB before fat LTO) | 13.4 MB |
 | seeder binary | 9.4 MB | 8.4 MB |
-| image | 70.7 MB, distroless glibc | 48.4 MB, Alpine |
+| image | 70.9 MB, distroless glibc | 48.4 MB, Alpine |
 | ready after start | 0.70–0.81 s | 0.71–0.74 s |
 | memory at idle | 13.1–13.8 MiB | 4.8–5.5 MiB |
 | peak after `posts_by_pk` | 18 MiB | 12 MiB |

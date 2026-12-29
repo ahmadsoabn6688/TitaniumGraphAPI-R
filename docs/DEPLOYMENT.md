@@ -35,7 +35,9 @@ Contents:
 - "Expect" shows real output. Timestamps, ids, tokens and sizes differ on your
   machine.
 - The demo JWT secret `dev-secret-change-me-0123456789abcdef` is public. Use it
-  only for the demo.
+  only for the demo. The gateway accepts it only because the demo
+  `gqlgate.yaml` sets `jwt.allow_insecure_secret: true`; any config without
+  that line refuses it at startup ([3.2](#32-the-jwt-secret)).
 
 ## 1. Prerequisites
 
@@ -103,7 +105,7 @@ laptop. Later builds reuse the cached layers: with unchanged sources,
 
 | Service | Image | What it does | Host port |
 |---|---|---|---|
-| `tidb` | `pingcap/tidb:v8.5.6` | A single TiDB. Its data lives in the volume `<project>_tidb-data` | `4000` (SQL), `10080` (status) |
+| `tidb` | `pingcap/tidb:v8.5.6` | A single TiDB (user `root`, no password). Its data lives in the volume `<project>_tidb-data` | `127.0.0.1:4000` (SQL), `127.0.0.1:10080` (status): this machine only, not the network |
 | `seed` | `gqlgate:local` | Runs `gqlgate-seed` once: waits for TiDB, then loads [`example/seed.sql`](../example/seed.sql) (schema `appdb`, a small blog). Leaves a schema that already has tables alone. Exits with code 0 | none |
 | `gqlgate` | `gqlgate:local` | The gateway. Starts after `seed` exits successfully, reads [`gqlgate.yaml`](../gqlgate.yaml) (mounted read-only at `/etc/gqlgate/gqlgate.yaml`), introspects `appdb`, serves `http://localhost:8080/graphql` | `8080` |
 
@@ -159,15 +161,26 @@ seed-1  | seed: schema "appdb" already has tables; left as is (GQLGATE_SEED_FORC
 Gateway log:
 
 ```sh
-docker compose logs gqlgate | head -3
+docker compose logs gqlgate | head -9
 ```
 
 Expect:
 
 ```
+gqlgate-1  | ... WARN development setting on: server.graphiql (GET serves the GraphiQL IDE)
+gqlgate-1  | ... WARN development setting on: server.debug (SQL statements are logged with their arguments, which are user data)
+gqlgate-1  | ... WARN development setting on: server.expose_db_errors (clients see the database's own error messages)
+gqlgate-1  | ... WARN development setting on: server.hot_reload (edits of the config file take effect while serving)
+gqlgate-1  | ... WARN development setting on: server.cors.allowed_origins "*" (any web site may call the API from a browser)
+gqlgate-1  | ... WARN development setting on: jwt.allow_insecure_secret (the token secret may be a published placeholder)
+gqlgate-1  | ... WARN development setting on: database TLS off for a remote host (add tls=true to database.params)
 gqlgate-1  | ... INFO gqlgate listening addr=http://0.0.0.0:8080/graphql schema=appdb tables=7 roles=3 graphiql=true hot_reload=true
 gqlgate-1  | ... INFO watching config for changes path=/etc/gqlgate/gqlgate.yaml interval=2s
 ```
+
+The seven `WARN development setting on:` lines are expected for the demo: the
+gateway logs one for every development setting that is on. A production
+config should start without them ([8.2](#82-logs)).
 
 A GraphQL query without a token (the `anonymous` role):
 
@@ -220,7 +233,8 @@ Expect:
 {"data":{"_role":"author","posts_connection":{"nodes":[{"id":1,"title":"Notes on the Analytical Engine"},{"id":2,"title":"Draft: poetry and math"}]}}}
 ```
 
-The author also sees their own draft (post 2). As admin (user 4):
+The author sees published posts and their own drafts (post 2 is Ada's
+draft). As admin (user 4):
 
 ```sh
 ADMIN=$(docker compose exec -T gqlgate gqlgate -config /etc/gqlgate/gqlgate.yaml -print-token 4)
@@ -237,6 +251,21 @@ Expect:
 
 In GraphiQL, paste `{"Authorization": "Bearer <token>"}` into the Headers tab.
 The README's [Quickstart](../README.md#quickstart) lists more queries to try.
+
+Every POST must send `Content-Type: application/json`. Without it the gateway
+answers HTTP 415:
+
+```sh
+curl -s localhost:8080/graphql -d '{"query":"{ _role }"}'; echo
+```
+
+```json
+{"errors":[{"message":"Content-Type must be application/json","extensions":{"code":"unsupported_media_type"}}]}
+```
+
+`-print-token 3` prints a token too, but user 3 (`alan`) is inactive
+(`users.is_active = 0`), so the gateway refuses that token with HTTP 403
+`no identity found for token sub "3"`.
 
 ### 2.5 Stop, reset, remove
 
@@ -260,7 +289,7 @@ as `compose.ports.yaml`:
 services:
   tidb:
     ports: !override
-      - "14000:4000"
+      - "127.0.0.1:14000:4000"
   gqlgate:
     ports: !override
       - "18080:8080"
@@ -311,19 +340,35 @@ environment does not set stops the gateway (it never becomes an empty string).
 
 ### 3.2 The JWT secret
 
-`jwt.secret` with HS256/384/512 must be at least 32 bytes. Generate one:
+`jwt.secret` with HS256/384/512 must be at least 32 bytes and random.
+Generate one:
 
 ```sh
-openssl rand -hex 32
+openssl rand -base64 48
 ```
 
-Expect 64 hex characters. Anyone who knows the secret can sign tokens the
-gateway accepts, with any user id or role. Keep it out of git and out of the
+Expect 64 characters. (`openssl rand -hex 32`, 64 hex characters, works
+too.) Anyone who knows the secret can sign tokens the gateway accepts, with
+any user id or role.
+
+The gateway refuses to start with a secret that looks like a placeholder
+(it contains `change-me`, `changeme`, `replace-me` or `example`) or has fewer
+than 10 distinct characters:
+
+```
+gqlgate: jwt.secret looks like a placeholder (it contains "change-me"): anyone who knows it can sign tokens for any user. Generate a secret with `openssl rand -base64 48` (jwt.allow_insecure_secret: true accepts it anyway, for a local demo only)
+```
+
+`jwt.allow_insecure_secret: true` turns that check off. The demo
+`gqlgate.yaml` sets it because Compose passes the public demo secret. Remove
+that line from any config you deploy. Keep it out of git and out of the
 image; pass it through the environment, `.env` or a secret store. Your sign-in
 service signs tokens with the same secret (see the README,
 [JWT contract](../README.md#jwt-contract-for-your-signup-service)). For RS* or
 ES* keys, set `jwt.public_key_file` instead (see
-[The YAML config](../README.md#the-yaml-config)).
+[The YAML config](../README.md#the-yaml-config)). RSA keys must have 2048 to
+8192 bits; a smaller one stops the start
+(`gqlgate: jwt.public_key_file holds a 1024-bit RSA key but RS256 needs one of 2048 to 8192 bits`).
 
 ### 3.3 Connect the Compose gateway to your TiDB
 
@@ -350,7 +395,9 @@ ES* keys, set `jwt.public_key_file` instead (see
 3. Replace the `tables:`, `native_queries:` and `roles:` sections of
    `gqlgate.yaml` with your own (see [3.4](#34-a-minimal-config)). The gateway
    checks every table and column it names against the real schema and refuses
-   to start when one is missing.
+   to start when one is missing. Delete the line
+   `allow_insecure_secret: true`, so that a placeholder secret cannot slip
+   through.
 
 4. Unless your schema has the demo's `users` table and you want the demo's
    `signup` and `signin` mutations, delete `hooks/src/auth.rs` (see
@@ -422,8 +469,8 @@ curl -s localhost:8080/graphql -H 'Content-Type: application/json' \
 ```
 
 Expect `{"data":{"_role":"admin"}}`. Without a token this config answers
-HTTP 401 `{"errors":[{"message":"missing Authorization header"}]}`, because it
-has no `jwt.anonymous_role`.
+HTTP 401 `{"errors":[{"message":"missing Authorization header","extensions":{"code":"unauthorized"}}]}`,
+because it has no `jwt.anonymous_role`.
 
 For production values on top of this, start from
 [`deploy/kubernetes/gqlgate.yaml`](../deploy/kubernetes/gqlgate.yaml) and see
@@ -467,7 +514,12 @@ Give it only `SELECT` if no role writes. For TLS (TiDB Cloud, for example), set
 | `gqlgate.yaml` (roles, tables, filters, limits) | Nothing, while `server.hot_reload: true`: the gateway reloads it within `reload_interval_seconds` (default 2). Some keys need a restart, see [8.3](#83-hot-reload) |
 | A file in `hooks/src/` (added, edited, removed) | `docker compose up --build -d gqlgate` |
 | Rust sources, `Cargo.toml`, `Cargo.lock` | `docker compose up --build -d gqlgate` |
+| A crate added to `hooks/Cargo.toml` | `docker compose up --build -d gqlgate` (see below) |
 | `example/seed.sql` | `docker compose up --build -d`, then `docker compose run --rm -e GQLGATE_SEED_FORCE=1 seed` |
+
+A crate you add to `hooks/Cargo.toml` is added to `Cargo.lock` by the build;
+every version `Cargo.lock` already pins stays. Commit `Cargo.lock` with the
+change so that later builds use the same versions.
 
 Each `.rs` file in `hooks/src/` (except `lib.rs`) is compiled in. The samples
 `hooks/src/avatar.rs.sample` and `hooks/src/signup.rs.sample` are not, until
@@ -527,7 +579,7 @@ Check:
 docker image ls gqlgate:1.0.0
 ```
 
-Expect a size of about 71 MB (`70.7MB`). The image is distroless (glibc and
+Expect a size of about 71 MB (`70.9MB`). The image is distroless (glibc and
 CA certificates, no shell, no package manager) and runs as user 65532. It holds:
 
 | Path | What |
@@ -566,7 +618,7 @@ Against a TiDB whose port 4000 is published on this machine:
 docker run -d --name gqlgate -p 8080:8080 \
   --add-host host.docker.internal:host-gateway \
   -v "$PWD/gqlgate.yaml:/etc/gqlgate/gqlgate.yaml:ro" \
-  -e GQLGATE_JWT_SECRET=dev-secret-change-me-0123456789abcdef \
+  -e GQLGATE_JWT_SECRET="$(openssl rand -base64 48)" \
   -e GQLGATE_DB_HOST=host.docker.internal \
   -e GQLGATE_DB_PORT=4000 \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true \
@@ -576,7 +628,9 @@ docker run -d --name gqlgate -p 8080:8080 \
 The root `gqlgate.yaml` names the host `tidb`, which exists only inside the
 Compose network; `GQLGATE_DB_HOST` points it elsewhere. Alternatively mount
 [`example/gqlgate.docker.yaml`](../example/gqlgate.docker.yaml), which already
-uses `host.docker.internal`.
+uses `host.docker.internal`. That file does not set
+`jwt.allow_insecure_secret`, so it refuses the demo secret: pass a generated
+one, as above.
 
 Check:
 
@@ -595,7 +649,7 @@ Two sets of manifests, both for `kubectl apply -k` (kustomize is built into
 
 | Directory | For | Contents |
 |---|---|---|
-| [`deploy/kubernetes/`](../deploy/kubernetes/kustomization.yaml) | production | `deployment.yaml`, `service.yaml`, `hpa.yaml`, `pdb.yaml`, `ingress.yaml` (commented out in `kustomization.yaml`), `gqlgate.yaml` (the config, turned into a ConfigMap), `secret.example.yaml` (an example only, not applied) |
+| [`deploy/kubernetes/`](../deploy/kubernetes/kustomization.yaml) | production | `deployment.yaml`, `service.yaml`, `hpa.yaml`, `pdb.yaml`, `ingress.yaml` and `networkpolicy.yaml` (both optional, commented out in `kustomization.yaml`), `gqlgate.yaml` (the config, turned into a ConfigMap), `secret.example.yaml` (an example only, not applied) |
 | [`deploy/kubernetes-demo/`](../deploy/kubernetes-demo/kustomization.yaml) | a local try | the production set plus a namespace `gqlgate-demo`, a TiDB (`tidb.yaml`, data in an `emptyDir`), a seed Job (`seed-job.yaml`) and a generated demo Secret; one gateway pod, no autoscaler |
 
 ### 6.1 The demo on a local cluster
@@ -649,16 +703,18 @@ Two sets of manifests, both for `kubectl apply -k` (kustomize is built into
    `deployment "gqlgate" successfully rolled out`, and:
 
    ```
-   NAME                       READY   STATUS      RESTARTS     AGE
-   gqlgate-<hash>             1/1     Running     1 (7s ago)   23s
-   gqlgate-seed-<id>          0/1     Completed   0            22s
-   tidb-<hash>                1/1     Running     0            23s
+   NAME                       READY   STATUS      RESTARTS   AGE
+   gqlgate-<hash>             1/1     Running     0          23s
+   gqlgate-seed-<id>          0/1     Completed   0          22s
+   tidb-<hash>                1/1     Running     0          23s
    ```
 
-   One restart of the gateway pod is normal here: it can start while the seed
-   Job is still loading, find the schema half-built, exit, and come back
-   (see [Troubleshooting](#9-troubleshooting)). It took about 25 seconds in
-   total on kind.
+   The gateway pod can start while the seed Job is still creating tables. It
+   does not exit then: it retries for up to `startup_wait_seconds` (60), and
+   its log shows
+   `WARN database/schema not ready (attempt N), retrying in 2s: tables.post_stats: "post_stats" is not among the exposed tables/views of schema "appdb"`
+   until the tables exist. So `RESTARTS` stays `0`. (Earlier versions exited
+   on that error and restarted once.)
 
 5. Reach it:
 
@@ -687,9 +743,11 @@ Two sets of manifests, both for `kubectl apply -k` (kustomize is built into
    ```
 
    The demo pod runs the config baked into the image
-   (`/usr/share/gqlgate/demo/gqlgate.yaml`, GraphiQL on), not the ConfigMap. Its
-   logs are JSON lines (`GQLGATE_LOG_FORMAT=json` from the Deployment).
-   GraphiQL is on http://localhost:8080/graphql.
+   (`/usr/share/gqlgate/demo/gqlgate.yaml`, GraphiQL on, the public demo
+   secret allowed), not the ConfigMap. Its logs are JSON lines
+   (`GQLGATE_LOG_FORMAT=json` from the Deployment) and start with the
+   `development setting on` warnings of [2.3](#23-verify). GraphiQL is on
+   http://localhost:8080/graphql.
 
 7. Remove it:
 
@@ -708,9 +766,14 @@ Two sets of manifests, both for `kubectl apply -k` (kustomize is built into
 - **Config.** `deploy/kubernetes/gqlgate.yaml` becomes the ConfigMap
   `gqlgate-config-<hash>`, mounted read-only at `/etc/gqlgate`. The hash
   changes with the content, so a changed config rolls the pods. It ships with
-  production settings: `graphiql: false`, `debug: false`, `hot_reload: false`,
-  limits set, `role_lookup` on the `users` table. Replace its `roles:` with
-  yours.
+  production settings: `graphiql: false`, `debug: false`,
+  `expose_db_errors: false`, `hot_reload: false`, no `allow_insecure_secret`,
+  limits set (`max_query_depth: 15`, `max_response_rows: 10000`,
+  `max_response_bytes: 10485760`), `role_lookup` on the `users` table with
+  `active_column: is_active` (deactivated users are refused) and
+  `cache_seconds: 30` (one role lookup per user per 30 s; a role change or a
+  deactivation takes effect within 30 s). Replace its `roles:` with yours, and
+  `active_column` with your column (or remove it).
 - **Secret.** The pods load every key of the Secret `gqlgate-secrets` as
   environment variables (`envFrom`): `GQLGATE_JWT_SECRET`, `GQLGATE_DB_USER`,
   `GQLGATE_DB_PASSWORD`, and optionally `GQLGATE_DB_HOST`, `_PORT`, `_SCHEMA`.
@@ -732,6 +795,15 @@ Two sets of manifests, both for `kubectl apply -k` (kustomize is built into
 - **Resources.** Requests `cpu: 250m`, `memory: 64Mi`; limit `memory: 512Mi`.
 - **Service.** `gqlgate`, port 80 to the pod's 8080, plain HTTP with WebSocket
   upgrades. Terminate TLS in front of it (Ingress or load balancer).
+- **NetworkPolicy** (optional, `networkpolicy.yaml`). Lets traffic reach the
+  pods on 8080 only from the namespace `ingress-nginx`, and lets the pods
+  reach only DNS (port 53 in `kube-system`) and TCP port 4000 (TiDB)
+  anywhere. It takes effect only where the network plugin enforces
+  NetworkPolicy (Calico, Cilium, most managed clusters). Before enabling it,
+  set your ingress controller's namespace and TiDB port, or narrow the TiDB
+  rule to its namespace or CIDR. With it on, other pods in the cluster can no
+  longer call the gateway directly; kubelet health probes are not affected
+  on common network plugins (the manifest's own note).
 
 ### 6.3 Production deploy
 
@@ -843,8 +915,26 @@ Two sets of manifests, both for `kubectl apply -k` (kustomize is built into
 
 8. Optional, Ingress: set your host name, TLS secret and ingress class in
    `deploy/kubernetes/ingress.yaml` (or a copy in your overlay) and add it to
-   `resources:`. Its annotations raise ingress-nginx's idle timeout to 3600 s
-   so that subscriptions (WebSockets) are not closed after 60 s.
+   `resources:`. Its ingress-nginx annotations:
+
+   | Annotation | Value | Why |
+   |---|---|---|
+   | `proxy-read-timeout`, `proxy-send-timeout` | `3600` | subscriptions (WebSockets) are not closed after 60 s idle |
+   | `proxy-body-size` | `1m` | refuses bodies over 1 MiB at the edge (the gateway's own limit) |
+   | `limit-rps` | `50` | requests per second per client address |
+   | `limit-burst-multiplier` | `4` | bursts up to 4 × `limit-rps` |
+
+   Tune `limit-rps` to your traffic. Behind it, the gateway answers HTTP 503
+   `too_many_requests` once `server.max_concurrent_requests` requests run at
+   once (default 4 × `database.max_open_conns`, so 80 per pod with the
+   production config). Other controllers have settings of their own.
+
+9. Optional, NetworkPolicy: check the ingress namespace and the TiDB port in
+   `deploy/kubernetes/networkpolicy.yaml` (see [6.2](#62-production-how-the-pieces-fit)),
+   then add it to `resources:` and apply again. Check that requests through
+   the Ingress still answer, and that the pods still reach TiDB
+   (`kubectl -n gqlgate logs deploy/gqlgate` shows no `not ready` retries
+   after a rollout).
 
 ### 6.4 Pointing at an existing TiDB
 
@@ -854,6 +944,11 @@ Two sets of manifests, both for `kubectl apply -k` (kustomize is built into
   `GQLGATE_DB_HOST` in the Secret.
 - Outside the cluster (TiDB Cloud, a VM): its host name, `database.port`, and
   `database.params: "tls=true"` when the server requires TLS.
+- Without `tls=true`, every start logs
+  `WARN development setting on: database TLS off for a remote host (add tls=true to database.params)`
+  for any host that is not on the same machine, an in-cluster
+  `tidb.<namespace>.svc` included. On a network you trust it is only a
+  reminder; elsewhere set `tls=true`.
 - Size the pool: every pod opens up to `database.max_open_conns` connections
   (20 in the production config). Check `maxReplicas` (10) × `max_open_conns`
   against what TiDB allows.
@@ -871,24 +966,42 @@ already sets most of them.
 | Setting | Production value | Why |
 |---|---|---|
 | `server.graphiql` | `false` | GraphiQL is a development IDE. Off, a browser GET answers 405 |
-| `server.debug` | `false` | On, it logs every SQL statement with its arguments and returns database error messages to clients |
+| `server.debug` | `false` | On, it logs every SQL statement with its arguments (user data) at DEBUG. It no longer changes what clients see |
+| `server.expose_db_errors` | `false` (the default) | On, clients get the database's own error messages (they can quote values, key names and SQL) and `db_error_number`. Off, they get a fixed text such as `unique constraint violated: a row with the same key already exists`, with the same `extensions.code` |
 | `server.hot_reload` | `false` | Roll the pods (or restart the container) to change config; see [8.3](#83-hot-reload) |
 | `server.host` | `0.0.0.0` in a container | The default `127.0.0.1` is unreachable from outside the container |
-| `jwt.secret` | at least 32 random bytes, from the environment | Anyone with it can mint any identity. HS* below 32 bytes is refused at startup |
+| `server.introspection`, `roles.<role>.introspection` | your choice; `false` for roles whose clients need no schema (default `true`) | Off, `__schema` and `__type` answer HTTP 400 `introspection_disabled` and validation errors leave out "Did you mean ...". GraphiQL and code generators then need a development gateway |
+| `server.hsts_max_age_seconds` | above 0 (for example `31536000`) if the TLS proxy does not send HSTS itself | Sends `Strict-Transport-Security`. Default 0: off |
+| `jwt.secret` | at least 32 random bytes, from the environment (`openssl rand -base64 48`) | Anyone with it can mint any identity. HS* below 32 bytes, a placeholder (`change-me`, `replace-me`, `example`, ...) or fewer than 10 distinct characters is refused at startup |
+| `jwt.allow_insecure_secret` | absent (default `false`) | `true` accepts placeholder secrets. The demo `gqlgate.yaml` sets it; never deploy it |
+| `jwt.public_key_file` (RS*) | a key of 2048 to 8192 bits | Smaller RSA keys are refused at startup |
 | `jwt.issuer`, `jwt.audience` | set them if your tokens carry `iss` and `aud` | Rejects tokens minted for another service |
+| `jwt.max_token_lifetime_seconds` | your issuer's token lifetime, for example `86400` (default 0 = no cap) | Refuses tokens whose `exp` is further away than that (HTTP 401 `token expires too late`). `-print-token` shortens its tokens to it |
+| `jwt.leeway_seconds` | `30` | Clock skew allowed for `exp`, `nbf` and `iat`; at most 300 (more is refused at startup). An `iat` in the future beyond it is refused |
 | `jwt.anonymous_role` | only if unauthenticated access is intended | Without it, requests need a token (401 otherwise) |
-| `jwt.role_lookup.cache_seconds` | above 0, for example `30` | At 0 (the default) every request looks the role up in the database. A cached role change takes effect after this many seconds |
+| `jwt.role_lookup.active_column` | your "is active" column, for example `is_active` (the production config sets it) | Users whose value is not true get HTTP 403 on their next request and their WebSocket is closed at the next re-check. Without it, a deactivated user keeps access until the token expires |
+| `jwt.role_lookup.cache_seconds` | above 0, for example `30` (the production config sets 30) | At 0 (the default) every request looks the role up in the database. A role change or deactivation takes effect after at most this many seconds |
 | `server.cors` | `enabled: true` with your exact origins; leave it out when no browser calls from another origin | `allowed_origins: ["*"]` (the demo's) lets any site call the API from a browser. The list also limits which origins may open a WebSocket (clients without an `Origin` header and pages from the gateway's own host are always allowed) |
-| `server.max_query_depth` | `15` (the default) | Bounds nesting; `-1` disables it. A deeper query answers HTTP 400 `query depth 16 exceeds the configured maximum of 15` |
-| `server.max_response_rows` | for example `10000` | Default 0 = unlimited. Bounds alias and relationship fan-out; see [Response limits](../README.md#response-limits) |
-| `server.max_response_bytes` | for example `10485760` | Default 0 = unlimited |
-| Request body | fixed at 1 MiB | Larger bodies answer HTTP 400 `invalid request body: http: request body too large`. Not configurable |
+| `server.max_query_depth` | `15` (the default) | Bounds nesting; `-1` disables it. A deeper query answers HTTP 400 `query_too_complex` (`query depth 18 exceeds the configured maximum of 15`) |
+| `server.max_aliases`, `max_operations`, `max_query_cost` | the defaults `100`, `50`, `50000` | Refuse alias fan-out, documents with many operations, and queries that would read too many rows (HTTP 400 `query_too_complex`); see [Request limits](../README.md#request-limits). `-1` disables one |
+| `server.max_response_rows` | `10000` (the default) | Bounds alias and relationship fan-out; `-1` = unlimited. See [Response limits](../README.md#response-limits) |
+| `server.max_response_bytes` | `10485760` (the default, 10 MiB) | `-1` = unlimited |
+| `server.max_concurrent_requests` | the default, 4 × `database.max_open_conns` (80 with the production config) | More GraphQL requests at once answer HTTP 503 `too_many_requests` with `Retry-After: 1` instead of queuing |
+| `server.read_timeout_seconds` | `10` (the default) | A client that does not finish sending its body in time gets HTTP 408 `request_timeout` |
+| `server.max_connections` | `10000` (the default) | Open client connections, WebSockets included, per process. Restart to change |
+| Request body | fixed at 1 MiB, `Content-Type: application/json` only | Larger bodies answer HTTP 400 `invalid request body: http: request body too large`; another content type 415. Not configurable |
 | `database.max_open_conns`, `max_idle_conns` | sized per pod | Defaults 10 and 5; production config 20 and 10. Pods × `max_open_conns` must fit the database |
 | `database.query_timeout_seconds` | `30` (default) or lower | Per-request execution limit; errors with `extensions.code: timeout` |
 | `database.startup_wait_seconds` | `60` | How long startup retries while the database comes up; see [9](#9-troubleshooting) for what it also delays |
 | `server.subscriptions.*` | sized to your clients | Live queries poll the database: N subscribers cost N queries per interval. Limits count per pod. See [Subscriptions](../README.md#subscriptions-live-queries) |
 | Indexes | on every column used in role `filter`s and frequent `where` clauses | Filters run on every request; see [Performance](../README.md#performance) |
 | Database user | only the rights the roles need ([3.6](#36-a-database-user-with-least-privilege)) | The gateway never needs DDL rights |
+
+Every response carries `Cache-Control: no-store`, `Referrer-Policy:
+no-referrer`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
+`Content-Security-Policy: frame-ancestors 'none'` (the GraphiQL page has its
+own policy, which allows esm.sh). Proxies in front need not add them; HSTS is
+the one to add, here or at the proxy.
 
 Also read [Hardening notes](../README.md#hardening-notes) and
 [Limitations](../README.md#limitations-deliberate-v1) once before going live.
@@ -924,6 +1037,7 @@ DEBUG (every SQL statement) and `false` at INFO. Lines to know:
 
 | Line | Meaning |
 |---|---|
+| `WARN development setting on: <setting> (<why>)` | logged once at startup for each development setting that is on: `server.graphiql`, `server.debug`, `server.expose_db_errors`, `server.hot_reload`, `server.cors.allowed_origins "*"`, `jwt.allow_insecure_secret`, and `database TLS off for a remote host` (no `tls=true` for a database not on the same machine). Normal for the demo; in production, turn each one off (the TLS one may stay on a private network) |
 | `INFO gqlgate listening addr=... schema=... tables=N roles=N` | started and serving |
 | `WARN database/schema not ready (attempt N), retrying in 2s: <error>` | startup is retrying, within `startup_wait_seconds`; `<error>` is the real cause |
 | `INFO config reloaded roles=N tables=N` | a hot reload took effect |
@@ -1015,8 +1129,8 @@ Measured with the demo config (`bench/gateway/README.md`, and the README's
 
 | Metric | Value |
 |---|---|
-| Image | 70.7 MB (distroless glibc) |
-| Gateway binary | 14.9 MB |
+| Image | 70.9 MB (distroless glibc) |
+| Gateway binary | 15.0 MB |
 | Ready after start | about 0.7 s (mostly connecting to TiDB and reading the schema) |
 | Memory, idle | about 13.5 MiB (mimalloc keeps freed memory for reuse) |
 | Memory, under load (50 connections) | 18 to 53 MiB peak |
@@ -1069,28 +1183,43 @@ the error at once, set `GQLGATE_WAIT_DB=0`.
 | `gqlgate: cannot reach database at tidb:4000: Error 1045 (28000): Access denied for user 'root'@'172.22.0.4' (using password: YES)` | Wrong user or password | Check `GQLGATE_DB_USER` / `GQLGATE_DB_PASSWORD` (they win over the YAML) |
 | `gqlgate: cannot reach database at tidb:4000: Error 1049 (42000): Unknown database 'nosuchdb'` | The schema does not exist | Fix `database.schema` / `GQLGATE_DB_SCHEMA`, or create the schema |
 | `gqlgate: environment variable(s) referenced in config but not set: GQLGATE_JWT_SECRET` | The config uses `${GQLGATE_JWT_SECRET}` and it is not set | Set it (`.env`, `-e`, or the Kubernetes Secret) |
-| `gqlgate: jwt.secret must be at least 32 bytes for HS256 (got 5)` | Secret too short | `openssl rand -hex 32` |
+| `gqlgate: jwt.secret must be at least 32 bytes for HS256 (got 5)` | Secret too short | `openssl rand -base64 48` |
+| ``gqlgate: jwt.secret looks like a placeholder (it contains "change-me"): anyone who knows it can sign tokens for any user. Generate a secret with `openssl rand -base64 48` (jwt.allow_insecure_secret: true accepts it anyway, for a local demo only)`` | The secret is the demo's, or an unchanged example (`secret.example.yaml`'s `replace-me-...` gives the same with `"replace-me"`) | Generate one: `openssl rand -base64 48`. Do not set `jwt.allow_insecure_secret` outside the local demo |
+| `gqlgate: jwt.secret has only 1 distinct characters (a repeated pattern, not random bytes): anyone who knows it can sign tokens for any user. Generate a secret with ...` | A secret with fewer than 10 distinct characters | `openssl rand -base64 48` |
+| `gqlgate: jwt.leeway_seconds must be at most 300 (got 600)` | Leeway too large | 300 or less (30 is usual) |
+| `gqlgate: jwt.public_key_file holds a 1024-bit RSA key but RS256 needs one of 2048 to 8192 bits` | RSA key too small. Checked after the database connection, so a database error shows first | A key of 2048 bits or more |
 | `gqlgate: read config: open /etc/gqlgate/gqlgate.yaml: no such file or directory` | No config mounted | Mount it: `-v "$PWD/gqlgate.yaml:/etc/gqlgate/gqlgate.yaml:ro"` |
 | `gqlgate: read config: open C:/Program Files/Git/etc/gqlgate/gqlgate.yaml: no such file or directory` | Git Bash rewrote the container path | `export MSYS_NO_PATHCONV=1` and run it again |
 | `gqlgate: parse config: yaml: unmarshal errors:` / `line 28: field graphiqll not found in type config.Server` | A misspelled key | Fix the key on that line |
 | `gqlgate: role "anonymous", table "users", select: column "nickname" does not exist` | A role names a column the table does not have | Fix the column list, or add the column |
 | `gqlgate: role "anonymous" grants permissions on table "nosuchtable", which is not among the exposed tables of schema "appdb"` | A role names a table that does not exist (or is excluded) | Fix the name, or check `schema_gen.tables` |
-| `gqlgate: tables.post_stats: "post_stats" is not among the exposed tables/views of schema "appdb"` | `tables:` names a table or view that does not exist. In the Kubernetes demo it appears once when the gateway starts while the seed Job is still loading | Fix the name. In the demo, nothing: the pod restarts and comes up |
+| `gqlgate: tables.post_stats: "post_stats" is not among the exposed tables/views of schema "appdb"` | `tables:` names a table or view that does not exist. It is retried for `startup_wait_seconds` first (as `WARN database/schema not ready ...`), because a seeder or migration may still be creating it; the Kubernetes demo shows a few of these warnings while the seed Job runs | Fix the name, or create the table. In the demo, nothing: the gateway comes up once the Job is done |
 | `gqlgate: custom field "signup" allows role "anonymous", which is not defined under roles:` | `hooks/src/auth.rs` is compiled in, but the config has no `anonymous` role | Delete `hooks/src/auth.rs` and rebuild, or add the role ([3.5](#35-the-demo-auth-hook)) |
 | `gqlgate: listen tcp 0.0.0.0:8080: bind: address already in use` | Another process has the gateway's port (same host or same network namespace) | Stop it, or change `server.port` |
 | `Bind for 0.0.0.0:8080 failed: port is already allocated` (from Docker or Compose) | Another container publishes that host port | Stop it, or map another host port ([2.6](#26-run-on-other-host-ports), or `-p 18080:8080`) |
 | `flag provided but not defined: -port` followed by the usage | Not a flag of `gqlgate` | `gqlgate -h` lists the flags: `-config`, `-print-token`, `-claims`, `-ttl`, `-healthcheck` |
-| HTTP 401 `{"errors":[{"message":"invalid token: token signature is invalid: signature is invalid"}]}` | The token was signed with another secret | Mint it with the gateway's secret; check both sides use the same `GQLGATE_JWT_SECRET` |
-| HTTP 401 `{"errors":[{"message":"invalid token: token has invalid claims: token is expired"}]}` | `exp` is in the past (beyond `leeway_seconds`) | Mint a new token |
-| HTTP 401 `{"errors":[{"message":"invalid token: token is malformed: ..."}]}` | Not a JWT | Send `Authorization: Bearer <jwt>` |
-| `{"errors":[{"message":"Authorization header is not a Bearer token"}]}` | The header is not `Bearer <token>`, often because the token variable was empty | Check `echo "$TOKEN"` prints a token; see the Git Bash row above |
-| HTTP 401 `{"errors":[{"message":"missing Authorization header"}]}` | No token, and the config has no `jwt.anonymous_role` | Send a token, or configure an anonymous role |
-| HTTP 403 `{"errors":[{"message":"no identity found for token sub \"999\""}]}` | `role_lookup` found no row for that user id | Use an existing id; a deleted user is refused |
-| HTTP 403 `{"errors":[{"message":"role \"admin\" is not among the caller's allowed roles"}]}` | The `X-Gqlgate-Role` header asks for a role the user may not take | Leave the header out, or grant the role (see [Role selection](../README.md#role-selection-allowed-roles)) |
+| HTTP 415 `{"errors":[{"message":"Content-Type must be application/json","extensions":{"code":"unsupported_media_type"}}]}` | The POST has no `Content-Type: application/json` header (curl `-d` sends `application/x-www-form-urlencoded`) | Add `-H 'Content-Type: application/json'` |
+| HTTP 400 `{"errors":[{"message":"batched requests are not supported: send one operation per request","extensions":{"code":"bad_request"}}]}` | The body is a JSON array | Send one operation per request |
+| HTTP 400 `{"errors":[{"message":"query cost 80201 exceeds server.max_query_cost (50000); ask for smaller pages (first, limit) or nest fewer lists","extensions":{"code":"query_too_complex"}}]}` (also for depth, aliases, operations) | The query is over a [request limit](../README.md#request-limits) | Smaller pages or a split query; or raise the limit if the query is legitimate |
+| HTTP 400 `{"errors":[{"message":"introspection (__schema, __type) is disabled for this role","extensions":{"code":"introspection_disabled"}}]}` | `server.introspection` or `roles.<role>.introspection` is `false` (GraphiQL and code generators get this) | Intended; use a development gateway for the schema |
+| HTTP 408 `{"errors":[{"message":"the request body did not arrive within 10s (server.read_timeout_seconds)","extensions":{"code":"request_timeout"}}]}` | The client sent its body too slowly | Check the client or network; raise `read_timeout_seconds` only for slow links |
+| HTTP 503 `{"errors":[{"message":"too many requests at once (server.max_concurrent_requests); retry shortly","extensions":{"code":"too_many_requests"}}]}`, header `Retry-After: 1` | `max_concurrent_requests` requests were already running | Clients retry after a second. If it is frequent, add pods (and database connections), or raise the limit |
+| HTTP 401 `{"errors":[{"message":"invalid token: token signature is invalid: signature is invalid","extensions":{"code":"unauthorized"}}]}` | The token was signed with another secret | Mint it with the gateway's secret; check both sides use the same `GQLGATE_JWT_SECRET` |
+| HTTP 401 `{"errors":[{"message":"invalid token: token has invalid claims: token is expired","extensions":{"code":"unauthorized"}}]}` | `exp` is in the past (beyond `leeway_seconds`) | Mint a new token |
+| HTTP 401 `{"errors":[{"message":"invalid token: token has invalid claims: token expires too late (more than jwt.max_token_lifetime_seconds = 3600 from now)","extensions":{"code":"unauthorized"}}]}` | The token is valid for longer than `jwt.max_token_lifetime_seconds` allows | Issue shorter tokens, or raise the cap to your issuer's lifetime |
+| HTTP 401 `{"errors":[{"message":"invalid token: token has invalid claims: token used before issued","extensions":{"code":"unauthorized"}}]}` | `iat` is in the future (beyond `leeway_seconds`): the issuer's clock is ahead | Fix the clock (NTP) on the issuer or the gateway host |
+| HTTP 401 `{"errors":[{"message":"invalid token: token claim \"sub\" must be an integer user id","extensions":{"code":"unauthorized"}}]}` | `role_lookup.id_column` is an integer column and the token's `sub` is not an integer (or a string of digits) | Put the numeric user id in `sub` |
+| HTTP 401 `{"errors":[{"message":"invalid token: token is malformed: ...","extensions":{"code":"unauthorized"}}]}` | Not a JWT | Send `Authorization: Bearer <jwt>` |
+| HTTP 401 `{"errors":[{"message":"Authorization header is not a Bearer token","extensions":{"code":"unauthorized"}}]}` | The header is not `Bearer <token>`, often because the token variable was empty | Check `echo "$TOKEN"` prints a token; see the Git Bash row above |
+| HTTP 401 `{"errors":[{"message":"missing Authorization header","extensions":{"code":"unauthorized"}}]}` | No token, and the config has no `jwt.anonymous_role` | Send a token, or configure an anonymous role |
+| HTTP 403 `{"errors":[{"message":"no identity found for token sub \"99999\"","extensions":{"code":"forbidden"}}]}` | `role_lookup` found no row for that user id, or the user is deactivated (`active_column`; demo user 3) | Use an existing, active user; deleted and deactivated users are refused |
+| HTTP 403 `{"errors":[{"message":"role \"admin\" is not among the caller's allowed roles","extensions":{"code":"forbidden"}}]}` | The `X-Gqlgate-Role` header asks for a role the user may not take | Leave the header out, or grant the role (see [Role selection](../README.md#role-selection-allowed-roles)) |
+| `signin` answers `too many attempts, try again later` (`too_many_attempts`) | The demo `signin` hook locks a username for 5 minutes after 5 failed sign-ins, per gateway process | Wait 5 minutes, or restart the gateway. Put a rate limit per client address in front too (the Ingress has one) |
 | `seed: refusing to seed non-local host "my-tidb.internal" ...` | The seeder protects non-local databases | Intended. See [8.7](#87-the-seeders-safety-switches) |
 | `Cannot query field "name" on type "users".` | The caller's role cannot read that field, or a reload just removed it | Check the role's `columns` and the token's role (`{ _role }`) |
 | `ERROR hot reload failed; keeping previous config err=reload rejected: ... — restart required` | The change needs a restart ([8.3](#83-hot-reload)) | Restart the gateway |
 | Kubernetes: `Startup probe failed: Get "http://<ip>:8080/healthz": dial tcp <ip>:8080: connect: connection refused` | The gateway is still connecting or retrying | `kubectl -n <ns> logs <pod>`: the `WARN ... retrying` line names the cause. A few of these during startup are normal |
+| `WARN development setting on: ...` at startup | A development setting is on ([8.2](#82-logs)) | Turn it off for production. `database TLS off for a remote host` may stay on a private network |
 | Kubernetes HPA `TARGETS cpu: <unknown>/70%`, event `FailedGetResourceMetric` | No metrics server | Install the metrics server, or scale by hand ([8.6](#86-scaling)) |
 
 ## 10. Production checklist
@@ -1100,25 +1229,42 @@ Before the first production deploy, confirm each line:
 - [ ] The image is built from your repository (your `hooks/` are compiled in),
       with the default `RELEASE_LTO` (fat), pushed with a unique tag.
 - [ ] `hooks/src/auth.rs` is deleted unless you use its `signup`/`signin`.
-- [ ] `server.graphiql: false`, `server.debug: false`, `server.hot_reload: false`.
+- [ ] `server.graphiql: false`, `server.debug: false`,
+      `server.expose_db_errors: false`, `server.hot_reload: false`.
+- [ ] The config has no `jwt.allow_insecure_secret`.
+- [ ] The startup log shows no `WARN development setting on:` line, except
+      `database TLS off for a remote host` if the database network is
+      private.
 - [ ] `server.host: 0.0.0.0` (in a container) and the port matches the probes
       and the Service (8080).
-- [ ] `GQLGATE_JWT_SECRET` is at least 32 random bytes, comes from a secret
-      store, and is shared only with your token issuer. Not the demo secret.
+- [ ] `GQLGATE_JWT_SECRET` is at least 32 random bytes
+      (`openssl rand -base64 48`), comes from a secret store, and is shared
+      only with your token issuer. Not the demo secret, not a `replace-me`
+      value (the gateway refuses both). RSA keys have 2048 bits or more.
 - [ ] `jwt.issuer` / `jwt.audience` are set if your tokens carry them.
+- [ ] `jwt.max_token_lifetime_seconds` matches your issuer's token lifetime.
 - [ ] `jwt.anonymous_role` is set only if anonymous access is intended, and that
       role grants only public data.
-- [ ] `jwt.role_lookup.cache_seconds` is above 0 (if you use `role_lookup`).
+- [ ] With `role_lookup`: `cache_seconds` is above 0, and `active_column`
+      names your "is active" column so that deactivated users are locked out.
 - [ ] CORS lists your exact origins, or is off; no `"*"`.
-- [ ] `server.max_response_rows` and `server.max_response_bytes` are set;
-      `max_query_depth` is not `-1`.
+- [ ] No request or response limit is `-1` (`max_query_depth`,
+      `max_aliases`, `max_operations`, `max_query_cost`, `max_response_rows`,
+      `max_response_bytes`, `max_concurrent_requests`), unless you mean it.
+- [ ] Introspection is off (`server.introspection: false` or per role) for
+      roles whose clients need no schema; codegen runs against a development
+      gateway.
+- [ ] HSTS is sent, by the TLS proxy or with `server.hsts_max_age_seconds`.
 - [ ] The database user has only `SELECT` (and, where roles write, `INSERT`,
       `UPDATE`, `DELETE`) on the schema; TLS (`database.params`) if the network
       is not private.
 - [ ] Pods × `database.max_open_conns` fits the database's connection limit.
 - [ ] Indexes exist for the columns in role filters and common `where`s.
 - [ ] TLS terminates in front of the gateway; for subscriptions, the proxy's
-      idle timeout is raised.
+      idle timeout is raised; the proxy limits body size and requests per
+      client address (the Ingress annotations do both).
+- [ ] Where the cluster enforces it, `networkpolicy.yaml` is enabled with
+      your ingress namespace and TiDB port.
 - [ ] Kubernetes 1.30 or later; the metrics server is installed (or the HPA is
       removed and replicas are set).
 - [ ] `kubectl apply -k <overlay> --dry-run=server` is clean, and after the

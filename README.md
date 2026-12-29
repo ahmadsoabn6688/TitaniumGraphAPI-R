@@ -1299,6 +1299,11 @@ server:
 A role can **subscribe** to the tables it is allowed to: the read root fields
 of the table appear on the role's `Subscription` root, and the gateway keeps
 re-running the subscription and pushes the result whenever it changed.
+An error result counts as a result: a subscription whose filter is refused
+(for example an unsent filter variable) gets one `next` with the error and
+then nothing more, because every poll gives the same error. The socket stays
+open; the client should `complete` it and subscribe again with a fixed
+request.
 
 ```yaml
 server:
@@ -2552,8 +2557,8 @@ parsed queries kept per role):
   RELEASE_LTO=thin` for faster builds while iterating on hooks);
 - introspection answered from encoded responses kept per role schema.
 
-It costs some space. The gateway binary is 14.9 MB against Go's 13.4 MB, and
-the image is 70.7 MB on distroless glibc against Go's 48.4 MB on Alpine. An
+It costs some space. The gateway binary is 15.0 MB against Go's 13.4 MB, and
+the image is 70.9 MB on distroless glibc against Go's 48.4 MB on Alpine. An
 idle gateway holds about 13.5 MiB against Go's 5 MiB, because mimalloc keeps
 memory for reuse. Under load the two are close: 18 to 53 MiB for Rust against
 12 to 65 MiB for Go. Both are ready about 0.7 s after start.
@@ -2891,8 +2896,9 @@ See [Null values and variables](#null-values-and-variables).
   `roles.<name>.introspection`) to refuse `__schema` and `__type` and leave
   "Did you mean …" out of validation errors. The schema is then no longer
   handed out, though a persistent caller can still probe for names.
-- Response rows and bytes are unlimited by default (`max_response_rows`,
-  `max_response_bytes`): set them for public APIs.
+- Responses are capped at 10000 rows and 10 MiB by default
+  (`max_response_rows`, `max_response_bytes`); lower them for public APIs, and
+  set -1 only where a client really needs unlimited responses.
 
 ### What else the gateway takes care of
 
