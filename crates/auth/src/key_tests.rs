@@ -72,12 +72,10 @@ fn key_files_of_every_kind() {
                 () => curve(has, alg, want_curve),
             };
             let want = match name.as_str() {
-                "rsa1024" if alg == "RS384" => {
-                    "jwt.public_key_file holds a 1024-bit RSA key but RS384 needs one of 2048 to 8192 bits".to_owned()
-                }
-                "rsa512" if rsa => {
-                    let min = if alg == "RS384" { 2048 } else { 1024 };
-                    format!("jwt.public_key_file holds a 512-bit RSA key but {alg} needs one of {min} to 8192 bits")
+                // Weak keys are refused for every algorithm.
+                "rsa512" | "rsa1024" if rsa => {
+                    let bits = &name[3..];
+                    format!("jwt.public_key_file holds a {bits}-bit RSA key but {alg} needs one of 2048 to 8192 bits")
                 }
                 n if n.starts_with("rsa") => {
                     if rsa {

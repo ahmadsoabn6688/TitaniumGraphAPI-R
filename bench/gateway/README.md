@@ -98,12 +98,15 @@ From the repository root, with the compose demo running (`docker compose up --bu
 # a larger dataset (into the demo appdb)
 docker run --rm -i --network titaniumgraphapi-r_default mysql:8.4 mysql -h tidb -P 4000 -u root < bench/gateway/scale.sql
 
-# the two gateways, same limits and config (build the Go image from its repository)
+# the two gateways, same limits and config (build the Go image from its repository);
+# the Go gateway does not know the Rust-only keys, so they go, the demo secret with them
 sed -e 's/^\(  graphiql:\) true/\1 false/' -e 's/^\(  debug:\) true/\1 false/' \
-    -e 's/^\(  hot_reload:\) true/\1 false/' gqlgate.yaml > /tmp/bench.yaml
+    -e 's/^\(  hot_reload:\) true/\1 false/' \
+    -e '/^ *\(expose_db_errors\|allow_insecure_secret\|active_column\):/d' gqlgate.yaml > /tmp/bench.yaml
+secret="$(openssl rand -base64 48)"
 for n in "rust-bench gqlgate:local" "go-bench gqlgate-go:bench"; do set -- $n
   docker run -d --name $1 --network titaniumgraphapi-r_default --cpus 2 --memory 512m \
-    -e GQLGATE_JWT_SECRET=dev-secret-change-me-0123456789abcdef -e GQLGATE_DB_HOST=tidb \
+    -e GQLGATE_JWT_SECRET="$secret" -e GQLGATE_DB_HOST=tidb \
     -v /tmp/bench.yaml:/etc/gqlgate/gqlgate.yaml:ro $2 -config /etc/gqlgate/gqlgate.yaml
 done
 

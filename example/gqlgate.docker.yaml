@@ -4,7 +4,7 @@
 #   docker build -t gqlgate .
 #   docker run --rm -p 8080:8080 --add-host host.docker.internal:host-gateway \
 #     -v ./example/gqlgate.docker.yaml:/etc/gqlgate/gqlgate.yaml:ro \
-#     -e GQLGATE_JWT_SECRET=dev-secret-change-me-0123456789abcdef gqlgate
+#     -e GQLGATE_JWT_SECRET="$(openssl rand -base64 48)" gqlgate
 version: 1
 
 database:
@@ -20,6 +20,7 @@ server:
   path: /graphql
   graphiql: true
   debug: true
+  expose_db_errors: true
   max_query_depth: 15
   hot_reload: true             # watch this file and reload on change (dev)
   reload_interval_seconds: 2
@@ -35,6 +36,7 @@ jwt:
     id_claim: sub
     id_column: id
     role_column: role
+    active_column: is_active
     username_column: username
     password_column: password
     cache_seconds: 0
@@ -68,7 +70,9 @@ roles:
           allow: true
           columns: [id, name, is_active, created_at]
       posts:
-        select: true
+        select:
+          allow: true
+          filter: "published = 1 OR author_id = :jwt.sub"
         insert:
           allow: true
           columns: [title, body, published, published_on]
@@ -82,7 +86,9 @@ roles:
           allow: true
           filter: "author_id = :jwt.sub"
       comments:
-        select: true
+        select:
+          allow: true
+          filter: "post_id IN (SELECT id FROM posts WHERE published = 1 OR author_id = :jwt.sub)"
         insert:
           allow: true
           columns: [post_id, body]
@@ -104,4 +110,6 @@ roles:
           allow: true
           columns: [id, name]
       comments:
-        select: true
+        select:
+          allow: true
+          filter: "post_id IN (SELECT id FROM posts WHERE published = 1)"

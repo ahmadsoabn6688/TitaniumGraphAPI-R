@@ -137,7 +137,7 @@ async fn test_write_check_stored_key_forms() {
 /// the error must then say the mutation was applied, so it is not retried.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_response_row_limit_after_commit() {
-    let Some(env) = Env::new(Setup::default().config(|c| c.server.max_response_rows = 3)).await else { return };
+    let Some(env) = Env::new(Setup::default().config(|c| c.server.max_response_rows = Some(3))).await else { return };
     let admin = env.token("admin", 4);
     let q = r#"mutation { update_users(where: {id: {_eq: 1}}, _set: {name: "Ada2"}) { returning { id posts { id comments { id } } } } }"#;
     let r = env.gql(&admin, q, json!({})).await.must_fail("the mutation itself was applied");

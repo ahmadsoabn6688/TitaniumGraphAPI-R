@@ -33,7 +33,7 @@ pub const CODE_RESPONSE_TOO_LARGE: &str = "response_too_large";
 /// Stored JSON does not fit its declared json_type.
 pub const CODE_JSON_SHAPE_MISMATCH: &str = "json_shape_mismatch";
 
-const GENERIC: &str = "database error (enable server.debug to see details)";
+const GENERIC: &str = "database error (enable server.expose_db_errors to see details)";
 
 /// The code and client-safe message of a MySQL/TiDB error number. The raw
 /// database message is never used here: it can carry SQL, key names and
@@ -77,11 +77,12 @@ pub(crate) fn classify_db_error(err: &DbError) -> (&'static str, &'static str, O
 impl RoleView {
     /// Turns a database error into a client-facing coded error. Expected,
     /// user-caused errors get their code and a safe message; anything else is
-    /// masked. With server.debug the database's own message is passed on.
+    /// masked. With server.expose_db_errors the database's own message is
+    /// passed on.
     pub(crate) fn db_err(&self, err: DbError) -> FieldError {
         let (code, msg, number) = classify_db_error(&err);
         let role = &*self.role;
-        if self.shared.cfg.server.debug {
+        if self.shared.cfg.server.expose_db_errors {
             let mut e = FieldError::coded(code, err.to_string());
             if let (Some(n), Some(ext)) = (number, e.extensions.as_mut()) {
                 std::sync::Arc::make_mut(ext).insert("db_error_number".into(), Value::Int(n.into()));
@@ -181,25 +182,28 @@ mod tests {
         }
     }
 
-    async fn view(debug: bool) -> Arc<RoleView> {
-        let yaml = format!("server: {{debug: {debug}}}\nroles: {{r: {{tables: {{t: {{select: true}}}}}}}}\n");
+    async fn view(expose: bool) -> Arc<RoleView> {
+        // debug alone logs, it does not expose.
+        let yaml = format!(
+            "server: {{debug: true, expose_db_errors: {expose}}}\nroles: {{r: {{tables: {{t: {{select: true}}}}}}}}\n"
+        );
         let g = Gate::offline(catalog(vec![Table::new("t", false, vec![pk("id", "bigint")])]), &yaml).await;
         g.unwrap_or_else(|e| panic!("build: {e}")).view("r").clone()
     }
 
     #[tokio::test]
-    async fn db_errors_are_masked_unless_debug() {
+    async fn db_errors_are_masked_unless_exposed() {
         let raw = || server(1062, "Duplicate entry 'ada@example.com' for key 'users.email'");
         let extension = |e: &FieldError, key: &str| e.extensions.as_ref().and_then(|x| x.get(key)).cloned();
 
         let masked = view(false).await.db_err(raw());
         assert_eq!(masked.message, "unique constraint violated: a row with the same key already exists");
         assert_eq!(masked.code(), Some(CODE_CONSTRAINT_VIOLATION));
-        assert_eq!(extension(&masked, "db_error_number"), None, "the error number is debug-only");
+        assert_eq!(extension(&masked, "db_error_number"), None, "the error number is exposed only on request");
 
-        let debug = view(true).await.db_err(raw());
-        assert_eq!(debug.message, "Error 1062 (HY000): Duplicate entry 'ada@example.com' for key 'users.email'");
-        assert_eq!(debug.code(), Some(CODE_CONSTRAINT_VIOLATION));
-        assert_eq!(extension(&debug, "db_error_number"), Some(Value::Int(1062)));
+        let exposed = view(true).await.db_err(raw());
+        assert_eq!(exposed.message, "Error 1062 (HY000): Duplicate entry 'ada@example.com' for key 'users.email'");
+        assert_eq!(exposed.code(), Some(CODE_CONSTRAINT_VIOLATION));
+        assert_eq!(extension(&exposed, "db_error_number"), Some(Value::Int(1062)));
     }
 }

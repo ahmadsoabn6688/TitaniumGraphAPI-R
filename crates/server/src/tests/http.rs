@@ -166,7 +166,7 @@ async fn test_cors_allows_role_header() {
 #[tokio::test]
 async fn limits_depth_body_and_response_size() {
     let mut cfg = config("  max_query_depth: 2\n", "");
-    cfg.server.max_response_bytes = 40;
+    cfg.server.max_response_bytes = Some(40);
     let f = Fixture::with(cfg).await;
     let deep = "{ __schema { types { name } } }";
     // On a valid document (also when it is cached), and before validation.

@@ -152,6 +152,9 @@ impl Verifier {
             message: format!("invalid token: {}", e.message),
             expired: e.expired,
         })?;
+        if let Some(resolver) = &self.resolver {
+            resolver.check_subject(&claims).map_err(|e| AuthError::unauthorized(format!("invalid token: {e}")))?;
+        }
 
         let mut role = self.default_role(&claims).await.map_err(AuthError::forbidden)?;
         if let Some(requested) = requested.filter(|r| **r != *role) {

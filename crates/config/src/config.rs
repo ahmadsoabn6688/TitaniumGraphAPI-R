@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -140,8 +140,12 @@ pub struct Server {
     pub port: i64,
     pub path: String,
     pub graphiql: bool,
-    /// Logs generated SQL + args.
+    /// Logs generated SQL + args (user data) and request timings.
     pub debug: bool,
+    /// Sends the database's own error messages, and their `db_error_number`,
+    /// to clients instead of the client-safe ones. They can quote SQL, key
+    /// names and values of columns the role cannot read: development only.
+    pub expose_db_errors: bool,
     pub cors: Cors,
     /// Caps selection-set nesting to stop abusive recursive queries over
     /// relationship fields. Default 15 (deep enough for GraphiQL's
@@ -159,12 +163,14 @@ pub struct Server {
     /// Caps the number of rows one request may read for its response (every
     /// page, relationship batch, vector search and mutation `returning`
     /// counts). A request that goes over fails with the error code
-    /// response_too_large instead of returning a huge result. 0 (the default)
-    /// = unlimited.
-    pub max_response_rows: i64,
+    /// response_too_large instead of returning a huge result. Absent:
+    /// [`DEFAULT_MAX_RESPONSE_ROWS`]. -1 = unlimited; 0 too, which is what it
+    /// meant when unlimited was the default. Always set once loaded.
+    pub max_response_rows: Option<i64>,
     /// Caps the size of the encoded JSON response; a larger one is replaced
-    /// by a response_too_large error. 0 (the default) = unlimited.
-    pub max_response_bytes: i64,
+    /// by a response_too_large error. Absent: [`DEFAULT_MAX_RESPONSE_BYTES`];
+    /// -1 (or 0) = unlimited. Always set once loaded.
+    pub max_response_bytes: Option<i64>,
     /// Caps how many root fields of one query operation run at the same time
     /// (each on its own pooled connection). 0 (the default) picks
     /// min(4, database.max_open_conns/2), at least 1; 1 runs them one after
@@ -173,6 +179,29 @@ pub struct Server {
     pub max_parallel_root_fields: i64,
     /// Live queries over WebSocket.
     pub subscriptions: Subscriptions,
+}
+
+/// The default `server.max_response_rows`: a page of max_page_size rows with
+/// a few relationship batches fits, a dump of a large table does not.
+pub const DEFAULT_MAX_RESPONSE_ROWS: i64 = 10_000;
+/// The default `server.max_response_bytes` (10 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: i64 = 10 << 20;
+
+impl Server {
+    /// The cap on the rows one request reads; None = unlimited.
+    pub fn response_row_limit(&self) -> Option<u64> {
+        positive_limit(self.max_response_rows)
+    }
+
+    /// The cap on the size of one encoded response; None = unlimited.
+    pub fn response_byte_limit(&self) -> Option<u64> {
+        positive_limit(self.max_response_bytes)
+    }
+}
+
+/// A response limit as a cap: -1 and 0 mean none.
+fn positive_limit(limit: Option<i64>) -> Option<u64> {
+    limit.and_then(|n| u64::try_from(n).ok()).filter(|n| *n > 0)
 }
 
 /// Cross-origin access (useful when GraphiQL or a SPA runs on a different
@@ -191,13 +220,24 @@ pub struct Jwt {
     pub algorithm: String,
     /// The shared secret for HS* algorithms. Supports `${ENV_VAR}`.
     pub secret: String,
+    /// Accepts a secret that looks like a placeholder (`change-me`,
+    /// `example`, ...) or a short repeated pattern. Such secrets are shipped
+    /// in sample files, so anyone could sign tokens with them: for a local
+    /// demo only. Default false.
+    pub allow_insecure_secret: bool,
     /// A PEM file with the public key for RS*/ES* algorithms.
     pub public_key_file: String,
     /// Optional iss check.
     pub issuer: String,
     /// Optional aud check.
     pub audience: String,
+    /// The clock skew tolerated for exp, nbf and iat; at most
+    /// [`MAX_LEEWAY_SECONDS`].
     pub leeway_seconds: i64,
+    /// Refuses tokens that stay valid for longer than this from now (exp
+    /// minus now), so that a token minted with a far-away exp cannot be used
+    /// for ever. 0 (the default) = no cap.
+    pub max_token_lifetime_seconds: i64,
     /// A dot path into the claims that yields the role string, e.g. "role" or
     /// "app_metadata.role" or "https://myapp/claims.role". Ignored when
     /// `role_lookup` is configured.
@@ -224,6 +264,10 @@ pub struct Jwt {
 /// The default `jwt.role_header`.
 pub const DEFAULT_ROLE_HEADER: &str = "X-Gqlgate-Role";
 
+/// The largest `jwt.leeway_seconds`: more stops being clock skew and keeps
+/// expired tokens alive.
+pub const MAX_LEEWAY_SECONDS: i64 = 300;
+
 impl Jwt {
     /// Whether the allowed roles come from the identity database
     /// (role_lookup.allowed_roles_column or _table).
@@ -237,10 +281,11 @@ impl Jwt {
     }
 }
 
-/// The identity table your signup service maintains. gqlgate reads exactly one
-/// column from it (`role_column`, matched on `id_column` by the token's
-/// `id_claim`); the username/password columns are only validated to exist at
-/// startup so the contract with your signup code is checked early.
+/// The identity table your signup service maintains. gqlgate reads the
+/// `role_column` from it (matched on `id_column` by the token's `id_claim`),
+/// and checks the `active_column` when set; the username/password columns are
+/// only validated to exist at startup so the contract with your signup code
+/// is checked early.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoleLookup {
     /// The identity table; setting it enables DB role resolution.
@@ -255,6 +300,12 @@ pub struct RoleLookup {
     pub id_column: String,
     /// Holds the role name. Default "role".
     pub role_column: String,
+    /// A column that must be true (non-zero) for the user to be let in: a
+    /// user whose value is false or NULL is refused like an unknown one, so a
+    /// deactivated account loses access with its next request (after the
+    /// cached lookup expires, see `cache_seconds`). "" (the default) = no
+    /// check.
+    pub active_column: String,
     /// `username_column` and `password_column` are your signup service's
     /// columns. They default to "username" and "password" and are checked to
     /// exist at startup; set explicitly to "" to skip the check.
@@ -467,6 +518,7 @@ yaml_struct!(Server, "config.Server" {
     "path" => path,
     "graphiql" => graphiql,
     "debug" => debug,
+    "expose_db_errors" => expose_db_errors,
     "cors" => cors,
     "max_query_depth" => max_query_depth,
     "hot_reload" => hot_reload,
@@ -480,10 +532,12 @@ yaml_struct!(Cors, "config.CORS" { "enabled" => enabled, "allowed_origins" => al
 yaml_struct!(Jwt, "config.JWT" {
     "algorithm" => algorithm,
     "secret" => secret,
+    "allow_insecure_secret" => allow_insecure_secret,
     "public_key_file" => public_key_file,
     "issuer" => issuer,
     "audience" => audience,
     "leeway_seconds" => leeway_seconds,
+    "max_token_lifetime_seconds" => max_token_lifetime_seconds,
     "role_claim" => role_claim,
     "role_lookup" => role_lookup,
     "anonymous_role" => anonymous_role,
@@ -496,6 +550,7 @@ yaml_struct!(RoleLookup, "config.RoleLookup" {
     "id_claim" => id_claim,
     "id_column" => id_column,
     "role_column" => role_column,
+    "active_column" => active_column,
     "username_column" => username_column,
     "password_column" => password_column,
     "cache_seconds" => cache_seconds,
@@ -666,6 +721,8 @@ impl Config {
         default_int(&mut server.max_query_depth, 15);
         default_int(&mut server.reload_interval_seconds, 2);
         default_int(&mut server.max_parallel_root_fields, (db.max_open_conns / 2).clamp(1, 4));
+        server.max_response_rows.get_or_insert(DEFAULT_MAX_RESPONSE_ROWS);
+        server.max_response_bytes.get_or_insert(DEFAULT_MAX_RESPONSE_BYTES);
         default_str(&mut self.jwt.role_claim, "role");
         default_str(&mut self.jwt.role_header, DEFAULT_ROLE_HEADER);
         let rl = &mut self.jwt.role_lookup;
@@ -707,8 +764,19 @@ impl Config {
             if jwt.secret.len() < 32 {
                 bail!("jwt.secret must be at least 32 bytes for {alg} (got {})", jwt.secret.len());
             }
+            if let Some(problem) = weak_secret(&jwt.secret).filter(|_| !jwt.allow_insecure_secret) {
+                bail!(
+                    "jwt.secret {problem}: anyone who knows it can sign tokens for any user. Generate a secret with `openssl rand -base64 48` (jwt.allow_insecure_secret: true accepts it anyway, for a local demo only)"
+                );
+            }
         } else if jwt.public_key_file.is_empty() {
             bail!("jwt.public_key_file is required for {alg}");
+        }
+        if jwt.leeway_seconds > MAX_LEEWAY_SECONDS {
+            bail!("jwt.leeway_seconds must be at most {MAX_LEEWAY_SECONDS} (got {})", jwt.leeway_seconds);
+        }
+        if jwt.max_token_lifetime_seconds < 0 {
+            bail!("jwt.max_token_lifetime_seconds must be >= 0 (0 = no cap)");
         }
         if self.roles.is_empty() {
             bail!("at least one role must be defined under roles:");
@@ -735,11 +803,15 @@ impl Config {
         if jwt.role_lookup.enabled() && jwt.role_lookup.cache_seconds < 0 {
             bail!("jwt.role_lookup.cache_seconds must be >= 0");
         }
-        if server.max_response_rows < 0 {
-            bail!("server.max_response_rows must be >= 0 (0 = unlimited)");
+        if !jwt.role_lookup.active_column.is_empty() && !jwt.role_lookup.enabled() {
+            bail!("jwt.role_lookup.active_column needs jwt.role_lookup.table (the column is read from it)");
         }
-        if server.max_response_bytes < 0 {
-            bail!("server.max_response_bytes must be >= 0 (0 = unlimited)");
+        for (key, limit) in
+            [("max_response_rows", server.max_response_rows), ("max_response_bytes", server.max_response_bytes)]
+        {
+            if limit.is_some_and(|n| n < -1) {
+                bail!("server.{key} must be >= -1 (-1 = unlimited)");
+            }
         }
         let n = server.max_parallel_root_fields;
         if n < 0 {
@@ -829,6 +901,29 @@ impl Config {
 }
 
 const VALID_ALGORITHMS: [&str; 9] = ["HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512"];
+
+/// Marks a secret copied from a sample file or a manifest template, such as
+/// the compose default `dev-secret-change-me-...` or the Kubernetes example's
+/// `replace-me-with-...`.
+const PLACEHOLDER_MARKERS: [&str; 4] = ["change-me", "changeme", "replace-me", "example"];
+
+/// Fewer distinct bytes than this make a secret a short repeated pattern, not
+/// random bytes. Hex output (`openssl rand -hex 32`) has only 16 symbols and
+/// must pass: a random 64-digit hex string lacks one of them about a quarter
+/// of the time, but even a 32-digit one has fewer than 10 only about once in
+/// ten thousand.
+const MIN_DISTINCT_SECRET_BYTES: usize = 10;
+
+/// Why an HS* secret is unfit for anything but a demo, if it is.
+fn weak_secret(secret: &str) -> Option<String> {
+    let lower = secret.to_ascii_lowercase();
+    if let Some(marker) = PLACEHOLDER_MARKERS.iter().find(|m| lower.contains(**m)) {
+        return Some(format!("looks like a placeholder (it contains {})", quote(marker)));
+    }
+    let distinct = secret.bytes().collect::<BTreeSet<u8>>().len();
+    (distinct < MIN_DISTINCT_SECRET_BYTES)
+        .then(|| format!("has only {distinct} distinct characters (a repeated pattern, not random bytes)"))
+}
 
 /// Whether `s` is an HTTP header field name (an RFC 9110 token).
 fn is_header_name(s: &str) -> bool {

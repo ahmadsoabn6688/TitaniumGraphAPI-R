@@ -14,6 +14,9 @@ database:
 jwt:
   algorithm: HS256
   secret: ${GQLGATE_JWT_SECRET}
+  # The seeder signs nothing, but the config must load with the placeholder
+  # secret docker compose and deploy/kubernetes-demo pass: local demo only.
+  allow_insecure_secret: true
 
 roles:
   admin:

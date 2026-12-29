@@ -1,4 +1,4 @@
-"""Differential test: the same requests against the Go gateway and the Rust
+r"""Differential test: the same requests against the Go gateway and the Rust
 gateway, each on its own identical copy of the demo schema, compared response
 by response (status, CORS headers, JSON body).
 
@@ -6,6 +6,12 @@ by response (status, CORS headers, JSON body).
 
 Expected differences are listed in INTENTIONAL and reported separately.
 Exit status 1 when an unexpected difference is found.
+
+Both run the demo gqlgate.yaml with GQLGATE_JWT_SECRET set to SECRET below.
+The Go gateway refuses the keys it does not know, so give it a copy without
+them:
+
+    sed '/^ *\(expose_db_errors\|allow_insecure_secret\|active_column\):/d' gqlgate.yaml
 """
 
 import asyncio

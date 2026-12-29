@@ -6,8 +6,7 @@ use std::io::ErrorKind;
 use aws_lc_rs::hmac;
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED, ECDSA_P521_SHA512_FIXED, ParsedPublicKey,
-    RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY, RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY,
-    RSA_PKCS1_2048_8192_SHA384, VerificationAlgorithm,
+    RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, VerificationAlgorithm,
 };
 use base64::Engine;
 use base64::alphabet;
@@ -63,16 +62,18 @@ impl Key {
 }
 
 fn rsa_key(name: &str, der: &[u8], bits: usize) -> Result<Key, String> {
-    let (min_bits, alg): (_, &'static dyn VerificationAlgorithm) = match name {
-        "RS256" => (1024, &RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY),
-        "RS384" => (2048, &RSA_PKCS1_2048_8192_SHA384),
-        "RS512" => (1024, &RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY),
+    let alg: &'static dyn VerificationAlgorithm = match name {
+        "RS256" => &RSA_PKCS1_2048_8192_SHA256,
+        "RS384" => &RSA_PKCS1_2048_8192_SHA384,
+        "RS512" => &RSA_PKCS1_2048_8192_SHA512,
         _ => return Err(format!("jwt.public_key_file holds an RSA key but jwt.algorithm is {name}")),
     };
-    // Such a key could never verify a token: say so at startup.
-    if !(min_bits..=8192).contains(&bits) {
+    // Such a key could never verify a token: say so at startup. Keys below
+    // 2048 bits can be factored with feasible effort (NIST SP 800-131A
+    // disallows them), so tokens signed with one could be forged.
+    if !(2048..=8192).contains(&bits) {
         return Err(format!(
-            "jwt.public_key_file holds a {bits}-bit RSA key but {name} needs one of {min_bits} to 8192 bits"
+            "jwt.public_key_file holds a {bits}-bit RSA key but {name} needs one of 2048 to 8192 bits"
         ));
     }
     let key =
