@@ -13,8 +13,8 @@ use gqlgate_catalog::{Catalog, Table};
 use gqlgate_config::{self as config, Config, MUTATION_RESPONSE_SHARED, ROOT_FIELD_KINDS, quote};
 use gqlgate_db::{Db, DbError};
 use gqlgate_graphql::{
-    EnumDef, EnumValueDef, FieldDef, Fields, InputObjectDef, InputValueDef, InterfaceDef, ObjectDef, Resolver, Schema,
-    SchemaDef, TypeDef, TypeRef, Value,
+    Cost, EnumDef, EnumValueDef, FieldDef, Fields, InputObjectDef, InputValueDef, InterfaceDef, ObjectDef, Resolver,
+    Schema, SchemaDef, TypeDef, TypeRef, Value,
 };
 use gqlgate_rbac::{Access, Filter, OpAccess, TableAccess};
 
@@ -390,6 +390,10 @@ async fn build_role(
             add_query_fields(&rv, ti, &mut query, &mut optional);
         }
         mutation_fields(&rv, ti, &mut def, &mut mutation, &mut optional);
+    }
+    // Each generated mutation is a statement of its own, whatever it returns.
+    for field in mutation.values_mut() {
+        field.cost = Cost::Read;
     }
     query.extend(native::native_fields(&rv));
     apply_root_docs(&rv, &mut query, &mut mutation);

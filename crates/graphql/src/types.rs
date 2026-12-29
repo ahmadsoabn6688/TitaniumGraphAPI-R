@@ -128,11 +128,27 @@ pub struct FieldDef {
     pub deprecation_reason: Option<String>,
     pub args: Args,
     pub resolver: Resolver,
+    /// What resolving it costs, for a server that bounds the cost of a
+    /// request before running it.
+    pub cost: Cost,
+}
+
+/// What a field costs per object it is resolved on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cost {
+    /// Computed from what its parent already holds.
+    #[default]
+    Free,
+    /// One database read, of at most one row (or one aggregate).
+    Read,
+    /// One database read of up to a page of rows, whose size the named
+    /// argument sets: it multiplies the cost of the field's selections.
+    Page(&'static str),
 }
 
 impl FieldDef {
     pub fn new(ty: TypeRef, resolver: Resolver) -> Self {
-        Self { ty, description: None, deprecation_reason: None, args: Args::new(), resolver }
+        Self { ty, description: None, deprecation_reason: None, args: Args::new(), resolver, cost: Cost::Free }
     }
     /// A field reading `key` from its parent map or row.
     pub fn key(ty: TypeRef, key: impl Into<Arc<str>>) -> Self {
@@ -149,6 +165,10 @@ impl FieldDef {
     }
     pub fn arg(mut self, name: impl Into<Arc<str>>, def: InputValueDef) -> Self {
         self.args.insert(name.into(), def);
+        self
+    }
+    pub fn costs(mut self, cost: Cost) -> Self {
+        self.cost = cost;
         self
     }
 }

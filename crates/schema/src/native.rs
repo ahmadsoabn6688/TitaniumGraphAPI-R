@@ -31,8 +31,8 @@ use gqlgate_config::{
 use gqlgate_db::Db;
 use gqlgate_graphql::gofmt::{format_value, parse_float};
 use gqlgate_graphql::{
-    ExecContext, FieldDef, FieldError, InputObjectDef, InputValueDef, Map, Resolved, Resolver, Row, ScalarDef, TypeDef,
-    TypeRef, Value,
+    Cost, ExecContext, FieldDef, FieldError, InputObjectDef, InputValueDef, Map, Resolved, Resolver, Row, ScalarDef,
+    TypeDef, TypeRef, Value,
 };
 use gqlgate_rbac::{Identity, OpAccess, TableAccess, resolve_native};
 
@@ -555,7 +555,10 @@ fn list_field(rv: &Arc<RoleView>, ni: &Arc<NativeInfo>) -> FieldDef {
             Ok(rows_value(rows))
         })
     });
-    let field = FieldDef::new(ni.ti.rows_type(), resolver).describe(desc).deprecate(&spec.deprecated);
+    let field = FieldDef::new(ni.ti.rows_type(), resolver)
+        .costs(Cost::Page("limit"))
+        .describe(desc)
+        .deprecate(&spec.deprecated);
     let limit = "Max rows (defaults to default_page_size, clamped to max_page_size).";
     ni.common_args(field).arg("limit", InputValueDef::new(TypeRef::named("Int")).describe(limit))
 }
@@ -602,6 +605,7 @@ fn connection_field(rv: &Arc<RoleView>, ni: &Arc<NativeInfo>) -> FieldDef {
         })
     });
     let mut field = FieldDef::new(TypeRef::Named(nm.conn_type.clone()).non_null(), resolver)
+        .costs(Cost::Page("first"))
         .describe(desc)
         .deprecate(&spec.deprecated);
     field.args = page_input_args();

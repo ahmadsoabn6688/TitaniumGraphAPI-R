@@ -104,3 +104,50 @@ fn json_types() {
     }
     assert_rejected(&format!("{base}    root_fields:\n      by_pk: {{json_type: Profile}}\n"), "columns only");
 }
+
+#[test]
+fn request_limits() {
+    let server = |lines: &str| format!("{}server:\n{lines}", with_db("  max_open_conns: 6\n"));
+    let s = parse(&server("  port: 8080\n")).server;
+    assert_eq!(
+        (s.max_operations, s.max_aliases, s.max_query_cost, s.max_concurrent_requests),
+        (50, 100, 50_000, 24),
+        "defaults; concurrent requests follow the pool"
+    );
+    assert_eq!((s.max_connections, s.read_timeout_seconds, s.hsts_max_age_seconds), (10_000, 10, 0));
+    let s = parse(&server(
+        "  max_operations: -1\n  max_aliases: 7\n  max_query_cost: -1\n  max_concurrent_requests: 3\n  \
+         max_connections: -1\n  read_timeout_seconds: 2\n  hsts_max_age_seconds: 600\n",
+    ))
+    .server;
+    assert_eq!((s.max_operations, s.max_aliases, s.max_query_cost, s.max_concurrent_requests), (-1, 7, -1, 3));
+    assert_eq!((s.max_connections, s.read_timeout_seconds, s.hsts_max_age_seconds), (-1, 2, 600));
+    for key in [
+        "max_operations",
+        "max_aliases",
+        "max_query_cost",
+        "max_concurrent_requests",
+        "max_connections",
+        "read_timeout_seconds",
+    ] {
+        let want = format!("server.{key} must be positive, or -1 for no limit (got -2)");
+        assert_rejected(&server(&format!("  {key}: -2\n")), &want);
+    }
+    assert_rejected(&server("  hsts_max_age_seconds: -1\n"), "server.hsts_max_age_seconds must be >= 0");
+}
+
+#[test]
+fn introspection_per_role() {
+    let roles = "roles:\n  admin:\n    tables: {\"*\": {select: true}}\n  anonymous:\n    introspection: false\n  \
+                 bare:\n  open:\n    introspection: true\n";
+    let yaml = |server: &str| {
+        let base = MINIMAL.split("roles:").next().unwrap();
+        format!("{base}server:\n  port: 8080\n{server}{roles}")
+    };
+    let cfg = parse(&yaml(""));
+    let allowed = |cfg: &Config| ["admin", "anonymous", "bare", "open", "missing"].map(|r| cfg.introspection(r));
+    assert_eq!(allowed(&cfg), [true, false, true, true, true], "on unless a role turns it off");
+    let cfg = parse(&yaml("  introspection: false\n"));
+    assert_eq!(allowed(&cfg), [false, false, false, true, false], "off unless a role turns it on");
+    assert_rejected(&yaml("  introspection: maybe\n"), "line 9: cannot unmarshal !!str `maybe` into bool");
+}

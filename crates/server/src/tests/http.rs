@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request};
+use hyper::Request;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
@@ -18,6 +18,14 @@ fn error(message: &str) -> String {
     format!("{{\"errors\":[{{\"message\":\"{message}\"}}]}}\n")
 }
 
+fn coded(code: &str, message: &str) -> String {
+    format!("{{\"errors\":[{{\"message\":\"{message}\",\"extensions\":{{\"code\":\"{code}\"}}}}]}}\n")
+}
+
+fn bad(message: &str) -> String {
+    coded("bad_request", message)
+}
+
 #[tokio::test]
 async fn answers_queries_and_errors_like_the_go_gateway() {
     let f = Fixture::new("").await;
@@ -25,22 +33,25 @@ async fn answers_queries_and_errors_like_the_go_gateway() {
     assert_eq!(a.parts(), (200, JSON, "{\"data\":{\"role\":\"anonymous\"}}\n"));
     assert_eq!(a.header("content-length"), a.body.len().to_string());
     let auth = format!("Bearer {}", f.token("viewer"));
-    let a = f.request("POST", "/graphql?x=1", &[("authorization", &auth)], r#"{"query":"{ role }"}"#).await;
+    let a = f.request("POST", "/graphql?x=1", &[("authorization", &auth), JSON_TYPE], r#"{"query":"{ role }"}"#).await;
     assert_eq!(a.body, "{\"data\":{\"role\":\"viewer\"}}\n");
 
     for (body, status, want) in [
-        ("", 400, error("invalid request body: EOF")),
-        ("{", 400, error("invalid request body: unexpected EOF")),
-        ("nope", 400, error("invalid request body: invalid character 'o' in literal null (expecting 'u')")),
+        ("", 400, bad("invalid request body: EOF")),
+        ("{", 400, bad("invalid request body: unexpected EOF")),
+        ("nope", 400, bad("invalid request body: invalid character 'o' in literal null (expecting 'u')")),
         (
             r#"{"query":1}"#,
             400,
-            error(
+            bad(
                 "invalid request body: json: cannot unmarshal number into Go struct field graphqlRequest.query of type string",
             ),
         ),
-        ("{}", 400, error("request has no query")),
-        (r#"{"query":" \n "}"#, 400, error("request has no query")),
+        ("{}", 400, bad("request has no query")),
+        (r#"{"query":" \n "}"#, 400, bad("request has no query")),
+        ("\"x\"", 400, bad("invalid request body: json: cannot unmarshal string into Go value of type server.graphqlRequest")),
+        (r#" [{"query":"{ role }"}]"#, 400, bad("batched requests are not supported: send one operation per request")),
+        ("[", 400, bad("batched requests are not supported: send one operation per request")),
         (
             r#"{"query":"query($n: Int) { echo(n: $n) }","variables":{"n":7}} ignored"#,
             200,
@@ -73,10 +84,93 @@ async fn answers_queries_and_errors_like_the_go_gateway() {
         }
     }
     // Authentication comes before the body is looked at.
-    let a = f.request("POST", "/graphql", &[("Authorization", "Basic x")], "{").await;
+    let a = f.request("POST", "/graphql", &[("Authorization", "Basic x"), JSON_TYPE], "{").await;
     assert_eq!(a.parts(), (401, JSON, &*error("Authorization header is not a Bearer token")));
-    let a = f.request("POST", "/graphql", &[("Authorization", "Bearer x")], "{").await;
+    let a = f.request("POST", "/graphql", &[("Authorization", "Bearer x"), JSON_TYPE], "{").await;
     assert_eq!(a.status, 401);
+}
+
+/// Only a body declared JSON is read: a browser sends the other kinds to
+/// any site without a CORS preflight.
+#[tokio::test]
+async fn only_json_bodies_are_read() {
+    let f = Fixture::new("").await;
+    let query = r#"{"query":"{ role }"}"#;
+    let unsupported = coded("unsupported_media_type", "Content-Type must be application/json");
+    for content_type in [
+        None,
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+        Some("multipart/form-data; boundary=x"),
+        Some("application/jsonp"),
+        Some("application/graphql"),
+        Some(""),
+    ] {
+        let headers: Vec<_> = content_type.map(|t| ("Content-Type", t)).into_iter().collect();
+        let a = f.request("POST", "/graphql", &headers, query).await;
+        assert_eq!(a.parts(), (415, JSON, &*unsupported), "{content_type:?}");
+    }
+    // Unauthenticated, too: nothing about the caller is looked at first.
+    let a = f.request("POST", "/graphql", &[("Authorization", "Basic x")], query).await;
+    assert_eq!(a.status, 415);
+    for content_type in
+        ["application/json", "Application/JSON", "application/json; charset=utf-8", " application/json ;x=y"]
+    {
+        let a = f.request("POST", "/graphql", &[("Content-Type", content_type)], query).await;
+        assert_eq!(a.body, "{\"data\":{\"role\":\"anonymous\"}}\n", "{content_type}");
+    }
+}
+
+/// Every response tells browsers not to sniff, cache, frame or refer to it.
+#[tokio::test]
+async fn sends_security_headers() {
+    let f = Fixture::with(config("  graphiql: true\n", "")).await;
+    let html = [("Accept", "text/html")];
+    let answers = [
+        f.post(r#"{"query":"{ role }"}"#).await,
+        f.post("{").await,
+        f.request("POST", "/graphql", &[], "{}").await,
+        f.request("GET", "/graphql", &[], "").await,
+        f.request("GET", "/healthz", &[], "").await,
+        f.request("GET", "/nope", &[], "").await,
+        f.request("GET", "/graphql", &html, "").await,
+    ];
+    for a in &answers {
+        let headers =
+            ["x-content-type-options", "cache-control", "referrer-policy", "x-frame-options"].map(|h| a.header(h));
+        assert_eq!(headers, ["nosniff", "no-store", "no-referrer", "DENY"], "{}", a.body);
+        assert_eq!(a.header("strict-transport-security"), "", "off by default");
+    }
+    for a in &answers[..6] {
+        assert_eq!(a.header("content-security-policy"), "frame-ancestors 'none'");
+    }
+    // The GraphiQL page's own policy lets it load from esm.sh and connect
+    // to this host only.
+    let csp = answers[6].header("content-security-policy");
+    assert!(csp.starts_with("default-src 'none'; script-src 'self' 'unsafe-inline' https://esm.sh;"), "{csp}");
+    assert!(csp.contains("; connect-src 'self' https://esm.sh ws://gw.example wss://gw.example;"), "{csp}");
+    assert!(csp.contains("; frame-ancestors 'none'"), "{csp}");
+
+    let mut cfg = config("  hsts_max_age_seconds: 31536000\n", "");
+    cfg.server.graphiql = true;
+    f.reload(&cfg, SUB_FIELDS);
+    assert_eq!(f.request("GET", "/healthz", &[], "").await.header("strict-transport-security"), "max-age=31536000");
+}
+
+#[test]
+fn graphiql_csp_takes_only_plain_hosts() {
+    let connect = |host| {
+        let csp = crate::http::graphiql_csp(host);
+        csp.split("; ").find(|d| d.starts_with("connect-src")).unwrap().to_owned()
+    };
+    assert_eq!(
+        connect(Some("localhost:8080")),
+        "connect-src 'self' https://esm.sh ws://localhost:8080 wss://localhost:8080"
+    );
+    assert_eq!(connect(Some("[::1]:80")), "connect-src 'self' https://esm.sh ws://[::1]:80 wss://[::1]:80");
+    for bad in [None, Some(""), Some("x; script-src *"), Some("a b"), Some("évil")] {
+        assert_eq!(connect(bad), "connect-src 'self' https://esm.sh", "{bad:?}");
+    }
 }
 
 #[tokio::test]
@@ -145,7 +239,7 @@ async fn test_cors_allows_role_header() {
     let f = Fixture::with(cfg).await;
     let app = [("Origin", "https://app.example")];
     for (method, path, status) in
-        [("OPTIONS", "/graphql", 204), ("OPTIONS", "/nope", 204), ("GET", "/nope", 404), ("POST", "/graphql", 400)]
+        [("OPTIONS", "/graphql", 204), ("OPTIONS", "/nope", 204), ("GET", "/nope", 404), ("POST", "/graphql", 415)]
     {
         let a = f.request(method, path, &app, "").await;
         assert_eq!(a.status, status);
@@ -172,7 +266,8 @@ async fn limits_depth_body_and_response_size() {
     // On a valid document (also when it is cached), and before validation.
     for query in [deep, deep, "{ a { b { nope } } }"] {
         let a = f.post(&format!(r#"{{"query":"{query}"}}"#)).await;
-        assert_eq!(a.parts(), (400, JSON, &*error("query depth 3 exceeds the configured maximum of 2")));
+        let too_deep = coded("query_too_complex", "query depth 3 exceeds the configured maximum of 2");
+        assert_eq!(a.parts(), (400, JSON, &*too_deep));
     }
     assert_eq!(f.post(r#"{"query":"{ role }"}"#).await.body, "{\"data\":{\"role\":\"anonymous\"}}\n");
     let a = f.post(r#"{"query":"{ role a: role b: role }"}"#).await;
@@ -184,10 +279,144 @@ async fn limits_depth_body_and_response_size() {
     assert_eq!(f.post(&fits).await.status, 200);
     for extra in [100, 3 << 20] {
         let a = f.post(&format!(r#"{{"query":"{}"}}"#, " ".repeat((1 << 20) + extra))).await;
-        assert_eq!(a.parts(), (400, JSON, &*error("invalid request body: http: request body too large")));
+        assert_eq!(a.parts(), (400, JSON, &*bad("invalid request body: http: request body too large")));
         assert_eq!(a.header("connection"), "close");
     }
     assert_eq!(f.post(&(r#"{"query":"{ role }"}"#.to_string() + &" ".repeat(1 << 20))).await.status, 200);
+}
+
+/// server.max_operations and max_aliases (the test schemas read no
+/// database, so they cost nothing: the e2e suite covers max_query_cost).
+#[tokio::test]
+async fn limits_operations_and_aliases() {
+    let f = Fixture::with(config("  max_operations: 2\n  max_aliases: 2\n", "")).await;
+    let too_complex = |message: &str| coded("query_too_complex", message);
+    let a = f.post(r#"{"query":"query A { role } query B { role } query C { role }","operationName":"A"}"#).await;
+    assert_eq!(a.parts(), (400, JSON, &*too_complex("document has 3 operations, more than server.max_operations (2)")));
+    let a = f.post(r#"{"query":"query A { role } query B { a: role }","operationName":"A"}"#).await;
+    assert_eq!(a.body, "{\"data\":{\"role\":\"anonymous\"}}\n");
+
+    let three = r#"{"query":"{ ...F c: role } fragment F on Query { a: role b: role }"}"#;
+    let want = too_complex("query has 3 aliased fields, more than server.max_aliases (2)");
+    for _ in 0..2 {
+        assert_eq!(f.post(three).await.parts(), (400, JSON, &*want), "also once the document is cached");
+    }
+    // Only the operation that runs counts.
+    let a =
+        f.post(r#"{"query":"query A { a: role b: role } query B { a: role b: role c: role }","operationName":"A"}"#);
+    assert_eq!(a.await.status, 200);
+    // Over a WebSocket too.
+    let mut cfg = config("  max_aliases: 2\n", "");
+    cfg.server.subscriptions.enabled = Some(true);
+    let f = Fixture::with(cfg).await;
+    let mut w = f.init(&f.token("viewer")).await;
+    w.subscribe("1", "{ a: role b: role c: role }").await;
+    assert_error(&w.read().await, "1", r#""extensions":{"code":"query_too_complex"}"#);
+}
+
+/// server.max_concurrent_requests: one more is refused at once.
+#[tokio::test]
+async fn limits_concurrent_requests() {
+    let mut cfg = config("  max_concurrent_requests: 1\n", "");
+    cfg.database.query_timeout_seconds = 2;
+    let f = Fixture::with(cfg).await;
+    let hanging = f.post(r#"{"query":"{ hang }"}"#);
+    let (hung, ()) = tokio::join!(hanging, async {
+        eventually(|| f.probe.hanging.load(SeqCst) == 1, || "not running".into()).await;
+        let a = f.post(r#"{"query":"{ role }"}"#).await;
+        let busy =
+            coded("too_many_requests", "too many requests at once (server.max_concurrent_requests); retry shortly");
+        assert_eq!((a.parts(), a.header("retry-after")), ((503, JSON, &*busy), "1"));
+        // Health checks are not GraphQL requests.
+        assert_eq!(f.request("GET", "/healthz", &[], "").await.status, 200);
+    });
+    assert!(hung.body.contains("context deadline exceeded"));
+    assert_eq!(f.post(r#"{"query":"{ role }"}"#).await.status, 200, "the slot is free again");
+}
+
+/// server.read_timeout_seconds: a body that does not arrive in time.
+#[tokio::test]
+async fn slow_bodies_time_out() {
+    let f = Fixture::with(config("  read_timeout_seconds: 1\n", "")).await;
+    let mut s = TcpStream::connect(f.addr).await.unwrap();
+    let head = "POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{";
+    s.write_all(head.as_bytes()).await.unwrap();
+    let start = Instant::now();
+    let mut out = String::new();
+    timeout(Duration::from_secs(5), s.read_to_string(&mut out)).await.expect("not answered").unwrap();
+    assert!((900..3000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
+    let a = Answer::parse(&out);
+    let late = coded("request_timeout", "the request body did not arrive within 1s (server.read_timeout_seconds)");
+    assert_eq!((a.parts(), a.header("connection")), ((408, JSON, &*late), "close"));
+}
+
+/// server.max_connections: further clients wait until a connection ends.
+#[tokio::test]
+async fn limits_connections() {
+    let f = Fixture::with(config("  max_connections: 1\n", "")).await;
+    let mut first = TcpStream::connect(f.addr).await.unwrap();
+    first.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    assert!(first.read(&mut [0; 1024]).await.unwrap() > 0);
+    let second = tokio::spawn({
+        let addr = f.addr;
+        async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        }
+    });
+    sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished(), "served beyond the limit");
+    drop(first);
+    let out = timeout(Duration::from_secs(5), second).await.expect("never served").unwrap();
+    assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+}
+
+/// server.introspection off: no __schema or __type, no names in "Did you
+/// mean", over HTTP and WebSocket; a role can turn it back on.
+#[tokio::test]
+async fn introspection_can_be_turned_off() {
+    let mut cfg = config("  introspection: false\n", "");
+    cfg.roles.get_mut("viewer").unwrap().get_or_insert_default().introspection = Some(true);
+    let f = Fixture::with(cfg).await;
+    let disabled = coded("introspection_disabled", "introspection (__schema, __type) is disabled for this role");
+    for query in [
+        "{ __schema { queryType { name } } }",
+        r#"{ __type(name: \"Query\") { name } }"#,
+        "{ role ...F } fragment F on Query { __schema { types { name } } }",
+    ] {
+        for _ in 0..2 {
+            let a = f.post(&format!(r#"{{"query":"{query}"}}"#)).await;
+            assert_eq!(a.parts(), (400, JSON, &*disabled), "{query}");
+        }
+    }
+    assert_eq!(
+        f.post(r#"{"query":"{ __typename role }"}"#).await.body,
+        "{\"data\":{\"__typename\":\"Query\",\"role\":\"anonymous\"}}\n"
+    );
+    let a = f.post(r#"{"query":"{ rol }"}"#).await;
+    assert!(a.body.contains(r#"Cannot query field \"rol\" on type \"Query\".""#), "{}", a.body);
+
+    // The viewer role may.
+    let auth = format!("Bearer {}", f.token("viewer"));
+    let viewer = async |query: &str| {
+        let body = format!(r#"{{"query":"{query}"}}"#);
+        f.request("POST", "/graphql", &[("Authorization", &auth), JSON_TYPE], &body).await.body
+    };
+    assert!(viewer("{ __schema { queryType { name } } }").await.starts_with("{\"data\":{\"__schema\""));
+    assert!(viewer("{ rol }").await.contains(r#"Did you mean \"role\"?"#));
+    // A reload that turns it off for the viewer is not bypassed by the
+    // cached response.
+    let mut cfg = config("  introspection: false\n", "");
+    cfg.server.subscriptions.enabled = Some(true);
+    f.reload(&cfg, SUB_FIELDS);
+    let a = viewer("{ __schema { queryType { name } } }").await;
+    assert!(a.contains("introspection_disabled"), "{a}");
+    let mut w = f.init(&f.token("viewer")).await;
+    w.subscribe("1", "{ __schema { queryType { name } } }").await;
+    assert_error(&w.read().await, "1", "introspection_disabled");
 }
 
 #[tokio::test]
@@ -220,7 +449,10 @@ async fn a_client_that_goes_away_stops_its_request() {
     let f = Fixture::new("").await;
     let mut s = TcpStream::connect(f.addr).await.unwrap();
     let body = r#"{"query":"{ hang }"}"#;
-    let request = format!("POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let request = format!(
+        "POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
     s.write_all(request.as_bytes()).await.unwrap();
     eventually(|| f.probe.hanging.load(SeqCst) == 1, || "not running".into()).await;
     drop(s);
@@ -266,7 +498,7 @@ async fn speaks_h2c() {
     for _ in 0..3 {
         let body = Full::new(Bytes::from_static(br#"{"query":"{ role }"}"#));
         let uri = format!("http://{}/graphql", f.addr);
-        let request = Request::builder().method(Method::POST).uri(uri).body(body).unwrap();
+        let request = Request::post(uri).header(JSON_TYPE.0, JSON_TYPE.1).body(body).unwrap();
         let reply = client.send_request(request).await.unwrap();
         assert_eq!(reply.status(), 200);
         let body = reply.into_body().collect().await.unwrap().to_bytes();
@@ -280,7 +512,7 @@ async fn speaks_h2c() {
 async fn handles_requests_without_a_connection() {
     let f = Fixture::new("").await;
     let body = Full::new(Bytes::from_static(br#"{"query":"{ role }"}"#));
-    let request = Request::builder().method(Method::POST).uri("/graphql").body(body).unwrap();
+    let request = Request::post("/graphql").header(JSON_TYPE.0, JSON_TYPE.1).body(body).unwrap();
     assert_eq!(f.server.handle(request).await.status(), 200);
     let upgrade = Request::get("/graphql")
         .header("connection", "upgrade")
@@ -313,7 +545,10 @@ async fn shuts_down_gracefully() {
     let request = tokio::spawn(async move {
         let mut s = TcpStream::connect(addr).await.unwrap();
         let body = r#"{"query":"{ hang }"}"#;
-        let head = format!("POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", body.len());
+        let head = format!(
+            "POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
         s.write_all((head + body).as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();

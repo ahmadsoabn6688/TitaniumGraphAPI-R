@@ -20,6 +20,8 @@ use crate::schema::Schema;
 pub struct DocumentCache {
     max_entries: usize,
     max_bytes: usize,
+    /// Whether validation errors suggest similar names.
+    suggest: bool,
     clock: AtomicU64,
     inner: RwLock<Inner>,
 }
@@ -40,7 +42,14 @@ impl DocumentCache {
     /// `max_bytes` bounds the total source text. Either bound at 0 turns the
     /// cache off.
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self { max_entries, max_bytes, clock: AtomicU64::new(0), inner: Default::default() }
+        Self { max_entries, max_bytes, suggest: true, clock: AtomicU64::new(0), inner: Default::default() }
+    }
+
+    /// Leaves "Did you mean ...?" out of validation errors, which would show
+    /// the names of a schema that is not to be introspected.
+    pub fn without_suggestions(mut self) -> Self {
+        self.suggest = false;
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -58,7 +67,7 @@ impl DocumentCache {
             return Ok(e.document.clone());
         }
         let document = Arc::new(crate::parse(query).map_err(|e| vec![e])?);
-        let errors = crate::validate(schema, &document);
+        let errors = crate::validation::validate_with(schema, &document, self.suggest);
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -124,6 +133,20 @@ mod tests {
         assert!(c.get_or_prepare(&s, "{ b }").is_err());
         assert!(c.get_or_prepare(&s, "{").is_err());
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn suggestions_can_be_left_out() {
+        let s = schema();
+        let message = |c: DocumentCache| c.get_or_prepare(&s, "{ aa(x: 1) }").unwrap_err()[0].message.clone();
+        assert_eq!(
+            message(DocumentCache::new(8, 1000)),
+            r#"Cannot query field "aa" on type "Query". Did you mean "a"?"#
+        );
+        assert_eq!(
+            message(DocumentCache::new(8, 1000).without_suggestions()),
+            r#"Cannot query field "aa" on type "Query"."#
+        );
     }
 
     #[test]

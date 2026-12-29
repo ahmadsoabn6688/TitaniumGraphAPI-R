@@ -7,7 +7,8 @@ use std::time::Duration;
 use gqlgate_graphql::GqlError;
 use gqlgate_graphql::ast::{Definition, Document, FragmentDefinition, OperationDefinition, OperationType, Selection};
 
-use crate::respond::{self, Rejected};
+use crate::request::GraphqlRequest;
+use crate::respond::{self, find_operation};
 use crate::{RoleSchema, State};
 
 /// An operation parsed and validated against one role's schema.
@@ -31,22 +32,18 @@ impl Prepared {
 }
 
 /// Parses and validates an operation for the role in `st`, the way an HTTP
-/// request is checked (depth limit, schema validation), and for a
+/// request is checked (limits, introspection, schema validation), and for a
 /// subscription also requires a single root field and looks up its interval.
-pub(crate) fn prepare(st: &Arc<State>, role: &Arc<str>, query: &str, op_name: &str) -> Result<Prepared, Vec<GqlError>> {
+pub(crate) fn prepare(st: &Arc<State>, role: &Arc<str>, request: &GraphqlRequest) -> Result<Prepared, Vec<GqlError>> {
     let fail = |message: String| Err(vec![GqlError::new(message)]);
     let Some(schema) = st.roles.get(role) else {
         return fail(format!("no schema for role {role}"));
     };
-    if query.trim().is_empty() {
+    if request.query.trim().is_empty() {
         return fail("request has no query".into());
     }
-    let document = match respond::prepare(st, schema, query) {
-        Ok(d) => d,
-        Err(Rejected::TooDeep(e)) => return fail(e),
-        Err(Rejected::Invalid(errors)) => return Err(errors),
-    };
-    let operation = match find_operation(&document, op_name) {
+    let document = respond::prepare(st, schema, request).map_err(respond::Rejected::into_errors)?;
+    let operation = match find_operation(&document, &request.operation_name) {
         Ok(op) => op,
         Err(e) => return fail(e),
     };
@@ -73,26 +70,6 @@ pub(crate) fn prepare(st: &Arc<State>, role: &Arc<str>, query: &str, op_name: &s
     }
     let roots = names.len();
     Ok(Prepared { st: st.clone(), role: role.clone(), document, op_type, interval, roots })
-}
-
-/// Picks the operation to run, as the executor does.
-fn find_operation<'d>(doc: &'d Document, name: &str) -> Result<&'d OperationDefinition, String> {
-    let mut found = None;
-    for def in &doc.definitions {
-        let Definition::Operation(op) = def else { continue };
-        if name.is_empty() {
-            if found.is_some() {
-                return Err("Must provide operation name if query contains multiple operations.".into());
-            }
-            found = Some(&**op);
-        } else if op.name.as_ref().is_some_and(|n| &*n.value == name) {
-            found = Some(&**op);
-        }
-    }
-    found.ok_or_else(|| match name {
-        "" => "Must provide an operation.".into(),
-        name => format!("Unknown operation named {}.", gqlgate_graphql::gofmt::quote(name)),
-    })
 }
 
 /// The distinct root fields (by response key) of an operation, following

@@ -335,6 +335,10 @@ fn reload_compatible(old: &Config, next: &Config) -> Result<(), GateError> {
     if (&server.host, server.port, &server.path) != (&next_server.host, next_server.port, &next_server.path) {
         bail!("reload rejected: server host/port/path changed — restart required");
     }
+    // The listener counts its connections against the limit it started with.
+    if server.max_connections != next_server.max_connections {
+        bail!("reload rejected: server.max_connections changed — restart required");
+    }
     Ok(())
 }
 
@@ -436,7 +440,7 @@ mod tests {
     #[test]
     fn reload_compatibility() {
         type Case = (&'static str, fn(&mut Config), Option<&'static str>);
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
             ("identical", |_| (), None),
             ("a soft change", |c| c.server.debug = true, None),
             ("the database port", |c| c.database.port = 4001, Some("database connection/schema changed")),
@@ -460,6 +464,7 @@ mod tests {
             ("the listen port", |c| c.server.port = 9090, Some("server host/port/path changed")),
             ("the listen host", |c| c.server.host = "::".into(), Some("server host/port/path changed")),
             ("the path", |c| c.server.path = "/api".into(), Some("server host/port/path changed")),
+            ("the connection limit", |c| c.server.max_connections = 5, Some("server.max_connections changed")),
         ];
         for (name, change, want) in cases {
             let mut next = config();
