@@ -18,7 +18,7 @@ use gqlgate_db::DbError;
 use gqlgate_graphql::ast::Field;
 use gqlgate_graphql::gofmt::parse_float;
 use gqlgate_graphql::{
-    FieldDef, FieldError, Map, ObjectDef, ResolveInfo, ResolveParams, Resolved, Resolver, TypeDef, TypeRef, Value,
+    Cost, FieldDef, FieldError, Map, ObjectDef, ResolveInfo, ResolveParams, Resolved, Resolver, TypeDef, TypeRef, Value,
 };
 use gqlgate_rbac::Identity;
 use parking_lot::Mutex;
@@ -256,7 +256,10 @@ pub(crate) fn aggregate_field(rv: &Arc<RoleView>, ti: &Arc<TableInfo>) -> FieldD
             async move { rv.run_aggregate(&ti, &id, args.get("where").and_then(Value::as_map), &req).await },
         )
     });
-    FieldDef::new(TypeRef::Named(ti.aggregate_name()).non_null(), resolver).describe(desc).arg("where", ti.where_arg())
+    FieldDef::new(TypeRef::Named(ti.aggregate_name()).non_null(), resolver)
+        .costs(Cost::Read)
+        .describe(desc)
+        .arg("where", ti.where_arg())
 }
 
 /// The aggregates a query actually selected.
@@ -484,7 +487,7 @@ pub(crate) fn rel_aggregate_field(rv: &Arc<RoleView>, parent: &Arc<TableInfo>, r
         let (rv, rel) = (rv.clone(), rel.clone());
         Resolver::new(move |p| rel_aggregate(&rv, &rel, &key_cols, &p).unwrap_or_else(Resolved::err))
     };
-    let mut field = FieldDef::new(TypeRef::Named(rel.target.clone()), resolver);
+    let mut field = FieldDef::new(TypeRef::Named(rel.target.clone()), resolver).costs(Cost::Read);
     if let Ok(child) = rv.table(&rel.target) {
         field.ty = TypeRef::Named(child.aggregate_name()).non_null();
         field = field.arg("where", child.where_arg());

@@ -160,6 +160,10 @@ INTENTIONAL = {
     "token_garbage": "Rust requires strict base64url in tokens (README, Differences); both answer 401",
     "null_eq_variable": "a null comparison is an error in Rust; Go dropped it and matched every row",
     "null_set_variable": "Rust sets NULL; Go dropped the column and refused the empty _set",
+    "depth_limit": "same 400 and message; Rust adds extensions.code query_too_complex",
+    "malformed_json": "same 400 and message; Rust adds extensions.code bad_request",
+    "empty_query": "same 400 and message; Rust adds extensions.code bad_request",
+    "batch_array": "both 400; Rust says batching is not supported (bad_request) instead of naming a Go type",
 }
 
 

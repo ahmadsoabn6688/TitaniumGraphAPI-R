@@ -23,9 +23,18 @@ impl Default for Suggester {
 }
 
 impl Suggester {
+    /// Suggests nothing: a schema that is not introspectable must not show
+    /// its names in errors either.
+    pub fn off() -> Self {
+        Self { left: 0, ..Default::default() }
+    }
+
     /// The options similar to `input`, the closest first; equally close ones
     /// in alphabetical order (graphql-go: in random order).
     pub fn similar<'a>(&mut self, input: &str, options: impl IntoIterator<Item = &'a Arc<str>>) -> Vec<&'a str> {
+        if self.left == 0 {
+            return Vec::new();
+        }
         let mut found: Vec<(u32, &str)> = Vec::new();
         for option in options {
             // No alternative is further away than half of the longer name.
@@ -69,6 +78,9 @@ impl Suggester {
     /// on: the interfaces of its possible types, the most common first, then
     /// the possible types themselves.
     pub fn types_with_field<'a>(&mut self, schema: &'a Schema, ty: &TypeDef, field: &str) -> Vec<&'a str> {
+        if self.left == 0 {
+            return Vec::new();
+        }
         let mut interfaces: Vec<(usize, &str)> = Vec::new();
         let mut objects: Vec<&str> = Vec::new();
         let possible = schema.possible_types(ty.name());

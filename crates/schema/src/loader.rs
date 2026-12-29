@@ -22,7 +22,7 @@ use gqlgate_catalog::Column;
 use gqlgate_db::DbError;
 use gqlgate_graphql::exec::to_json_string;
 use gqlgate_graphql::{
-    ExecContext, FieldDef, FieldError, InputValueDef, Map, ResolveParams, Resolved, Resolver, Row, TypeRef, Value,
+    Cost, ExecContext, FieldDef, FieldError, InputValueDef, Map, ResolveParams, Resolved, Resolver, Row, TypeRef, Value,
 };
 use parking_lot::Mutex;
 
@@ -545,7 +545,7 @@ pub(crate) fn object_rel_field(rv: &Arc<RoleView>, rel: &Arc<RelInfo>) -> FieldD
             Ok(Value::Row(row))
         }))
     });
-    FieldDef::new(ty, resolve).describe(&rel.description).deprecate(&rel.deprecated)
+    FieldDef::new(ty, resolve).costs(Cost::Read).describe(&rel.description).deprecate(&rel.deprecated)
 }
 
 /// Rows of the target whose join columns match this row (an FK on the target
@@ -598,7 +598,8 @@ pub(crate) fn array_rel_field(rv: &Arc<RoleView>, rel: &Arc<RelInfo>) -> FieldDe
             Ok(Value::List(page))
         }))
     });
-    let mut def = FieldDef::new(ty, resolve).describe(&rel.description).deprecate(&rel.deprecated);
+    let mut def =
+        FieldDef::new(ty, resolve).costs(Cost::Page("limit")).describe(&rel.description).deprecate(&rel.deprecated);
     if let Ok(target) = rv.table(&rel.target) {
         let order_by = TypeRef::named(format!("{}_order_by", target.type_name));
         def = def

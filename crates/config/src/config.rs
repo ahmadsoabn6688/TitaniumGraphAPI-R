@@ -151,6 +151,18 @@ pub struct Server {
     /// relationship fields. Default 15 (deep enough for GraphiQL's
     /// introspection query); -1 disables the check.
     pub max_query_depth: i64,
+    /// Caps the operation definitions of one document: a request runs one of
+    /// them, yet every one is parsed and validated. Default 50; -1 = no limit.
+    pub max_operations: i64,
+    /// Caps the aliased fields of the operation that runs, fragments
+    /// expanded: aliases are how one small request asks for the same
+    /// expensive field many times. Default 100; -1 = no limit.
+    pub max_aliases: i64,
+    /// Caps the estimated cost of the operation that runs: every field that
+    /// reads the database costs the product of the page sizes of the lists
+    /// above it (`first`/`limit`, else schema_gen.default_page_size, at most
+    /// max_page_size). Default 50000; -1 = no limit.
+    pub max_query_cost: i64,
     /// Watches the config file and rebuilds the schemas/roles/hooks in place
     /// when it changes, a dev convenience. Connection settings and the listen
     /// host/port/path cannot change this way (they require a restart). Leave
@@ -177,6 +189,27 @@ pub struct Server {
     /// another. Mutations always run serially. Above 1 it must be less than
     /// database.max_open_conns.
     pub max_parallel_root_fields: i64,
+    /// Caps the GraphQL requests over HTTP that are validated or executed at
+    /// the same time; one more is answered 503 (too_many_requests) at once
+    /// instead of queueing for a pooled connection. Health checks and
+    /// WebSockets do not count. Default 4 times database.max_open_conns; -1 = no
+    /// limit.
+    pub max_concurrent_requests: i64,
+    /// Caps the open client connections (WebSockets included); the listener
+    /// stops accepting while it is reached. Fixed at startup. Default 10000;
+    /// -1 = no limit.
+    pub max_connections: i64,
+    /// How long a client may take to send a request body; a slower one is
+    /// answered 408 and disconnected. Default 10; -1 = no limit.
+    pub read_timeout_seconds: i64,
+    /// Sends `Strict-Transport-Security: max-age=<n>` with every response.
+    /// Default 0 = no header (TLS usually ends at a proxy, which should set
+    /// it).
+    pub hsts_max_age_seconds: i64,
+    /// Answers `__schema` and `__type` (and suggests similar names in
+    /// validation errors); `roles.<name>.introspection` overrides it per
+    /// role. `None` (unset) = on.
+    pub introspection: Option<bool>,
     /// Live queries over WebSocket.
     pub subscriptions: Subscriptions,
 }
@@ -403,6 +436,8 @@ pub struct Role {
     /// and presets: server-forced ARGUMENT values (":jwt.<claim>" or a
     /// literal) that the client cannot set or override.
     pub native_queries: BTreeMap<String, Option<OpPerm>>,
+    /// Overrides server.introspection for this role.
+    pub introspection: Option<bool>,
 }
 
 /// Per-operation permissions for one table.
@@ -527,6 +562,14 @@ yaml_struct!(Server, "config.Server" {
     "max_response_bytes" => max_response_bytes,
     "max_parallel_root_fields" => max_parallel_root_fields,
     "subscriptions" => subscriptions,
+    "max_operations" => max_operations,
+    "max_aliases" => max_aliases,
+    "max_query_cost" => max_query_cost,
+    "max_concurrent_requests" => max_concurrent_requests,
+    "max_connections" => max_connections,
+    "read_timeout_seconds" => read_timeout_seconds,
+    "hsts_max_age_seconds" => hsts_max_age_seconds,
+    "introspection" => introspection,
 });
 yaml_struct!(Cors, "config.CORS" { "enabled" => enabled, "allowed_origins" => allowed_origins });
 yaml_struct!(Jwt, "config.JWT" {
@@ -573,7 +616,11 @@ yaml_struct!(SchemaGen, "config.SchemaGen" {
     "mutation_response" => mutation_response,
 });
 yaml_struct!(TableFilter, "config.TableFilter" { "include" => include, "exclude" => exclude });
-yaml_struct!(Role, "config.Role" { "tables" => tables, "native_queries" => native_queries });
+yaml_struct!(Role, "config.Role" {
+    "tables" => tables,
+    "native_queries" => native_queries,
+    "introspection" => introspection,
+});
 yaml_struct!(TablePerm, "config.TablePerm" {
     "select" => select,
     "insert" => insert,
@@ -723,6 +770,12 @@ impl Config {
         default_int(&mut server.max_parallel_root_fields, (db.max_open_conns / 2).clamp(1, 4));
         server.max_response_rows.get_or_insert(DEFAULT_MAX_RESPONSE_ROWS);
         server.max_response_bytes.get_or_insert(DEFAULT_MAX_RESPONSE_BYTES);
+        default_int(&mut server.max_operations, 50);
+        default_int(&mut server.max_aliases, 100);
+        default_int(&mut server.max_query_cost, 50_000);
+        default_int(&mut server.max_concurrent_requests, db.max_open_conns.saturating_mul(4));
+        default_int(&mut server.max_connections, 10_000);
+        default_int(&mut server.read_timeout_seconds, 10);
         default_str(&mut self.jwt.role_claim, "role");
         default_str(&mut self.jwt.role_header, DEFAULT_ROLE_HEADER);
         let rl = &mut self.jwt.role_lookup;
@@ -813,6 +866,21 @@ impl Config {
                 bail!("server.{key} must be >= -1 (-1 = unlimited)");
             }
         }
+        if server.hsts_max_age_seconds < 0 {
+            bail!("server.hsts_max_age_seconds must be >= 0 (0 = no header)");
+        }
+        for (key, value) in [
+            ("max_operations", server.max_operations),
+            ("max_aliases", server.max_aliases),
+            ("max_query_cost", server.max_query_cost),
+            ("max_concurrent_requests", server.max_concurrent_requests),
+            ("max_connections", server.max_connections),
+            ("read_timeout_seconds", server.read_timeout_seconds),
+        ] {
+            if value < -1 {
+                bail!("server.{key} must be positive, or -1 for no limit (got {value})");
+            }
+        }
         let n = server.max_parallel_root_fields;
         if n < 0 {
             bail!("server.max_parallel_root_fields must be >= 0 (0 = default, 1 = serial)");
@@ -897,6 +965,15 @@ impl Config {
             }
         }
         Ok(())
+    }
+}
+
+impl Config {
+    /// Whether callers of `role` may introspect the schema: the role's
+    /// override, else server.introspection.
+    pub fn introspection(&self, role: &str) -> bool {
+        let own = self.roles.get(role).and_then(|r| r.as_ref()?.introspection);
+        own.or(self.server.introspection).unwrap_or(true)
     }
 }
 

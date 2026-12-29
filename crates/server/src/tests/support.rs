@@ -30,6 +30,9 @@ use crate::{Server, State};
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
+/// The header every GraphQL POST needs.
+pub const JSON_TYPE: (&str, &str) = ("Content-Type", "application/json");
+
 pub fn field(ty: &str, f: impl Fn(ResolveParams<'_>) -> Resolved + Send + Sync + 'static) -> FieldDef {
     FieldDef::new(TypeRef::named(ty), Resolver::new(f))
 }
@@ -272,7 +275,7 @@ impl Fixture {
         Answer::parse(&self.raw(r + "\r\n" + body).await)
     }
     pub async fn post(&self, body: &str) -> Answer {
-        self.request("POST", "/graphql", &[], body).await
+        self.request("POST", "/graphql", &[JSON_TYPE], body).await
     }
 
     /// Fails with the HTTP status when the server does not upgrade.

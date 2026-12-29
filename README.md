@@ -56,7 +56,7 @@ working `signup` / `signin` for the demo schema.
 | Auth & RBAC | alg-pinned JWT verification, role from a claim, the users table or a hook, per-request role selection header, per-role schemas, row filters with `:jwt.<claim>` parameters, column lists, restricted filter surface | `jwt:`, `roles:` | [YAML config](#the-yaml-config), [RBAC semantics](#rbac-semantics), [Role selection](#role-selection-allowed-roles) |
 | Vector search | `<t>_nearest_by_<col>` top-K over `VECTOR` columns (cosine, L2, L1, inner product) | automatic | [Vector search](#vector-search-similarity--nearest) |
 | Extensibility | compiled-in Rust hooks: mutation lifecycle hooks, custom root fields, computed fields on table types, custom role resolution | `hooks/`, `hooks:` | [Custom hooks](#custom-hooks--fields-the-hooks-directory) |
-| Operations | concurrent query root fields, depth limit, body limit, response row/byte limits, query timeout, hot config reload, GraphiQL, health check, Docker image, Kubernetes manifests | `server:` | [Concurrent root fields](#concurrent-root-fields), [Response limits](#response-limits), [Hot reload](#hot-config-reload-dev), [Deployment](#deployment) |
+| Operations | concurrent query root fields, request cost/alias/depth limits, body limit, response row/byte limits, query timeout, concurrency and connection caps, hot config reload, GraphiQL, health check, Docker image, Kubernetes manifests | `server:` | [Concurrent root fields](#concurrent-root-fields), [Request limits](#request-limits), [Response limits](#response-limits), [Hot reload](#hot-config-reload-dev), [Deployment](#deployment) |
 
 ### Compared with Hasura v3
 
@@ -348,10 +348,18 @@ server:
   graphiql: true           # GET <path> serves GraphiQL; keep off in prod
   debug: true              # logs SQL with its arguments (user data); dev only
   expose_db_errors: true   # clients get the database's error messages; dev only (default false)
+  introspection: true      # __schema/__type and "Did you mean" (default true; roles.<name>.introspection overrides)
   max_query_depth: 15      # -1 disables
+  max_operations: 50       # operation definitions per document (-1 = unlimited)
+  max_aliases: 100         # aliased fields of the operation that runs, fragments expanded (-1 = unlimited)
+  max_query_cost: 50000    # estimated database work of the operation (see "Request limits"; -1 = unlimited)
   max_response_rows: 10000 # rows one request may return (default 10000; -1 = unlimited)
   max_response_bytes: 10485760  # size cap of the JSON response (default 10 MiB; -1 = unlimited)
   max_parallel_root_fields: 4  # query root fields run at once (default min(4, max_open_conns/2); 1 = serial)
+  max_concurrent_requests: 40  # GraphQL requests at once, more get 503 (default 4 x max_open_conns; -1 = unlimited)
+  max_connections: 10000   # open client connections, WebSockets included (default 10000; -1 = unlimited; restart to change)
+  read_timeout_seconds: 10 # time to send a request body, else 408 (default 10; -1 = unlimited)
+  hsts_max_age_seconds: 0  # >0 sends Strict-Transport-Security (default 0: TLS usually ends at the proxy)
   hot_reload: true         # watch this file, rebuild in place (dev only)
   reload_interval_seconds: 2
   cors:
@@ -469,6 +477,7 @@ native_queries:            # optional parameterized SQL root fields (see "Native
 
 roles:
   <role-name>:
+    introspection: false   # overrides server.introspection for this role (optional)
     tables:
       "<table-or-*>":      # "*" is the fallback for tables not named explicitly
         select: true|false|{...}   # same shape for insert/update/delete
@@ -636,6 +645,7 @@ jwt:
 
 ```http
 POST /graphql
+Content-Type: application/json
 Authorization: Bearer <jwt: {"sub": 1, "role": "author", "roles": ["editor"], "exp": …}>
 X-Gqlgate-Role: editor
 
@@ -1200,7 +1210,8 @@ cmd/gqlgate/         the commands: gqlgate (serve, -print-token, -healthcheck)
 crates/
   gqlgate/           the library: Gate (open, reload, serve, startup retry),
                      Registry, prelude, logging; tests/e2e is the end-to-end suite
-  server/            HTTP, GraphiQL (embedded), CORS, depth and size limits,
+  server/            HTTP, GraphiQL (embedded), CORS, request limits (depth,
+                     cost, aliases, concurrency, timeouts), security headers,
                      WebSocket subscriptions (graphql-transport-ws)
   schema/            per-role GraphQL schema, parameterized SQL, where/filter
                      surface, dataloader, keyset pagination, aggregates, vector
@@ -1504,8 +1515,9 @@ server:
   reload_interval_seconds: 2
 ```
 
-Connection settings (including `max_open_conns` / `max_idle_conns`) and the
-listen host/port/path can't change this way (they need a new pool or listener);
+Connection settings (including `max_open_conns` / `max_idle_conns`), the
+listen host/port/path and `server.max_connections` can't change this way (they
+need a new pool or listener);
 such a change is rejected and the previous config keeps serving. So is a file
 that does not load or does not fit the database. Applications that embed the
 gateway can also call `gate.reload().await` (e.g. on SIGHUP). Keep `hot_reload`
@@ -1522,10 +1534,11 @@ connection limits apply from the next connection or operation.
 
 ## Querying it (React or any client)
 
-The API is plain GraphQL over `POST <path>`, so any client works: `fetch`,
-Apollo Client, urql, graphql-request. Send the JWT your signup service issued
-in the `Authorization` header; the role (and thus the visible schema) follows
-from it.
+The API is plain GraphQL over `POST <path>` with a JSON body
+(`Content-Type: application/json`, which every GraphQL client sends), so any
+client works: `fetch`, Apollo Client, urql, graphql-request. Send the JWT your
+signup service issued in the `Authorization` header; the role (and thus the
+visible schema) follows from it.
 
 ```ts
 const res = await fetch("http://localhost:8080/graphql", {
@@ -2079,6 +2092,10 @@ Errors follow the GraphQL spec, and carry an `extensions.code`:
 | `response_too_large` | `server.max_response_rows` / `max_response_bytes` exceeded |
 | `json_shape_mismatch` | stored JSON does not fit its declared [`json_type`](#typed-json-columns) |
 
+Requests refused before they run (see below) carry codes too:
+`bad_request`, `unsupported_media_type`, `request_timeout`,
+`too_many_requests`, `query_too_complex` and `introspection_disabled`.
+
 ```json
 { "data": { "insert_users_one": null },
   "errors": [{ "message": "unique constraint violated: a row with the same key already exists",
@@ -2100,10 +2117,83 @@ Two flags in `extensions` tell a client not to repeat a write blindly:
   `COMMIT`, so the write may or may not have been applied.
 
 GraphQL errors come with HTTP status 200. A request that never reaches
-execution gets another status and `{"errors": [...]}`: 400 for a malformed
-body, a missing query or too deep a query, 401 for a missing or invalid token,
-403 for a role that is not allowed, 405 for methods other than POST (a GET that
-accepts HTML gets GraphiQL, if it is on).
+execution gets another status and `{"errors": [...]}`:
+
+| Status | `extensions.code` | Cause |
+|---|---|---|
+| 400 | `bad_request` | a malformed body, a JSON array (batched requests are not supported), a missing query |
+| 400 | `query_too_complex` | over `max_query_depth`, `max_operations`, `max_aliases` or `max_query_cost` ([Request limits](#request-limits)) |
+| 400 | `introspection_disabled` | `__schema` or `__type` for a role without introspection |
+| 401 | | a missing or invalid token |
+| 403 | | a role that is not allowed |
+| 405 | | a method other than POST (a GET that accepts HTML gets GraphiQL, if it is on) |
+| 408 | `request_timeout` | the body did not arrive within `read_timeout_seconds` |
+| 415 | `unsupported_media_type` | a POST whose `Content-Type` is not `application/json` |
+| 503 | `too_many_requests` | `max_concurrent_requests` are running; comes with `Retry-After: 1` |
+
+### Request limits
+
+Before a request runs, the operation it asks for is measured, fragments
+expanded, and refused with 400 and `extensions.code: query_too_complex` (the
+message names the limit and the value) when it is over one of these:
+
+```yaml
+server:
+  max_query_depth: 15     # nesting of selections, in every operation of the document
+  max_operations: 50      # operation definitions in the document
+  max_aliases: 100        # aliased fields of the operation that runs
+  max_query_cost: 50000   # estimated database work of the operation that runs
+```
+
+**The cost model.** Every field that reads the database costs 1 for each
+object it is resolved on, and a field that reads a page of rows multiplies
+what it selects by the page size. So a field costs the product of the page
+sizes of the lists above it:
+
+| Field | Costs | Multiplies its selections by |
+|---|---|---|
+| root `<t>_connection`, `<t>_list`, native queries and their connections, `<t>_nearest_by_<col>` | 1 | its `first` / `limit` |
+| array relationship (`posts`) | 1 per parent | its `limit` |
+| `_by_pk`, unique-key lookups, object relationships, `<t>_aggregate` (root and nested), mutations | 1 (per parent) | 1 |
+| columns, `nodes`, `page_info`, `total_count`, aggregate values, `__typename`, introspection, custom (hook) fields | 0 | 1 |
+
+A page size is the field's `first` or `limit` (a literal, or a variable's
+value or default), else `schema_gen.default_page_size`, never more than
+`max_page_size`, just as the resolvers use them. `@skip` and `@include` are
+not taken into account: the estimate is an upper bound. Examples with the
+defaults (pages of 25, at most 200):
+
+| Query | Cost |
+|---|---|
+| `{ posts_by_pk(id: 1) { title author { name } } }` | 2 |
+| `{ posts_connection(first: 10) { nodes { title author { name } comments_aggregate { count } } } }` | 1 + 10 x 2 = 21 |
+| `{ users_connection { nodes { posts { comments { body } } } } }` | 1 + 25 x (1 + 25 x 1) = 651 |
+| `{ users_connection(first: 200) { nodes { posts(limit: 200) { comments(limit: 200) { body } } } } }` | 1 + 200 x (1 + 200 x 1) = 40201 |
+| the same with `author { name }` next to `comments` | 1 + 200 x (1 + 200 x 2) = 80201: refused |
+
+Typical application queries cost well under 1000; the default of 50000 lets
+a full page of 200 carry a nested page of 200 (40201) and stops anything
+much larger. Aliases are counted on their own (`max_aliases`): twenty aliased
+copies of an aggregate cost only 20, yet each is a full table scan. All four
+limits are read per request, so a hot reload changes them; -1 turns one off.
+
+Besides what a request asks for, the gateway bounds how many it serves and
+how long a client may take:
+
+- **`max_concurrent_requests`** (default 4 x `database.max_open_conns`):
+  GraphQL requests over HTTP being validated or run at once. One more is
+  answered at once with 503, `too_many_requests` and `Retry-After: 1`, rather
+  than queued behind the pool. `/healthz` and WebSockets (which have their own
+  limits, see Subscriptions) do not count.
+- **`read_timeout_seconds`** (default 10): the time a client has to send a
+  request body, after the 10 seconds it has for the header. A slower one is
+  answered 408 and disconnected.
+- **`max_connections`** (default 10000): open client connections, WebSockets
+  included. At the limit the gateway stops accepting, and new connections
+  wait in the listen backlog until one ends. Fixed at startup: a reload that
+  changes it is rejected.
+- Idle HTTP/2 connections are pinged every 30 seconds and closed when a ping
+  is not answered within 10.
 
 ### Response limits
 
@@ -2642,7 +2732,19 @@ See [Null values and variables](#null-values-and-variables).
 - **A misspelled key in a permission** (`colums:`) is reported in the startup
   log. The Go version ignores it silently.
 - **Large and hostile queries** are bounded: nesting of 500 levels and the
-  work spent on validation, besides `max_query_depth`.
+  work spent on validation, besides `max_query_depth`, and the new
+  `max_operations`, `max_aliases` and `max_query_cost`
+  ([Request limits](#request-limits)). With their defaults, a document of
+  more than 50 operations, an operation of more than 100 aliases or one that
+  would read pages of 200 rows three levels deep is refused where the Go
+  version ran it.
+- **Request limits and response headers.** At most
+  `max_concurrent_requests` GraphQL requests run at once (503 beyond),
+  request bodies must arrive within `read_timeout_seconds` (408),
+  connections are capped by `max_connections`, every response carries
+  `Cache-Control: no-store`, `Referrer-Policy: no-referrer`,
+  `X-Frame-Options: DENY` and a Content-Security-Policy, and introspection
+  can be turned off (`server.introspection`, per role).
 - **Panics in your code** answer "internal error"; the text is only logged.
 - **Hot reload** also applies a changed `server.debug` to the log level and a
   changed secret to `sign_token`, and does not miss an edit made while the
@@ -2677,12 +2779,50 @@ See [Null values and variables](#null-values-and-variables).
 - **A request that contains SDL** (`type X { … }` and the like) is refused
   with `GraphQL cannot execute a request containing a …` also when that SDL
   uses an unknown directive; the Go version named the directive instead.
+- **A POST needs `Content-Type: application/json`** (with or without a
+  charset); anything else gets 415 `unsupported_media_type`. The Go version
+  read any body as JSON, so a cross-site form or `text/plain` request (which a
+  browser sends without a CORS preflight) could run a query or mutation.
+- **Request errors carry codes.** The 400 answers to a malformed body or a
+  missing query have `extensions.code: bad_request`, and the one to too deep
+  a query `query_too_complex`; the messages are the same.
+- **A batched request** (a JSON array) is answered `batched requests are not
+  supported: send one operation per request` (400, `bad_request`), not with
+  the Go type name `json: cannot unmarshal array into Go value of type
+  server.graphqlRequest`.
 - **Message texts** that quote the Go database driver or Go type names differ in
   a few places. Match on `extensions.code`, not on texts.
 
 ## Hardening notes
 
-What the gateway takes care of: all client input and JWT claim values are bound
+### Security defaults
+
+- POST bodies are read only when declared `application/json` (no
+  cross-site form or `text/plain` requests), up to 1 MiB, within 10 seconds
+  (`read_timeout_seconds`); request headers within 10 seconds.
+- A request is refused before it runs when it nests deeper than 15, has more
+  than 50 operations, more than 100 aliases or costs more than 50000
+  ([Request limits](#request-limits)).
+- At most 4 x `max_open_conns` GraphQL requests run at once (503 beyond), at
+  most 10000 connections are open, and dead HTTP/2 connections are found by
+  pings.
+- Every response carries `X-Content-Type-Options: nosniff`,
+  `Cache-Control: no-store`, `Referrer-Policy: no-referrer`,
+  `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors
+  'none'`; the GraphiQL page gets a policy that allows only its CDN
+  (esm.sh) and this host. `Strict-Transport-Security` is off until
+  `hsts_max_age_seconds` is set (set it, or have the TLS proxy set it).
+- GraphiQL is off unless `server.graphiql: true`. Introspection is on by
+  default for compatibility: set `server.introspection: false` (or per role,
+  `roles.<name>.introspection`) to refuse `__schema` and `__type` and leave
+  "Did you mean …" out of validation errors. The schema is then no longer
+  handed out, though a persistent caller can still probe for names.
+- Response rows and bytes are unlimited by default (`max_response_rows`,
+  `max_response_bytes`): set them for public APIs.
+
+### What else the gateway takes care of
+
+All client input and JWT claim values are bound
 as SQL parameters (never interpolated, not even keyset cursor keys, which TiDB
 compares exactly against BIGINT PKs); the query-depth check measures each
 fragment once, so a small fan-out fragment document can't cause exponential
