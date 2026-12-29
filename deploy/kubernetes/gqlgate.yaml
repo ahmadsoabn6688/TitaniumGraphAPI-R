@@ -18,7 +18,8 @@ server:
   port: 8080
   path: /graphql
   graphiql: false
-  debug: false                  # true would expose database errors to clients
+  debug: false                  # true logs SQL with its arguments (user data)
+  expose_db_errors: false       # true sends database error messages to clients
   hot_reload: false             # a changed config rolls the pods instead
   max_query_depth: 15
   max_response_rows: 10000
@@ -36,6 +37,10 @@ jwt:
     id_claim: sub
     id_column: id
     role_column: role
+    active_column: is_active    # deactivated users (is_active = 0) are refused
+    # One lookup per user per 30 s instead of one per request; a role change
+    # or deactivation then applies within 30 s.
+    cache_seconds: 30
   anonymous_role: anonymous
   leeway_seconds: 30
 

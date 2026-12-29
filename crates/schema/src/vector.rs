@@ -18,8 +18,8 @@ use gqlgate_catalog::Column;
 use gqlgate_config::quote;
 use gqlgate_graphql::gofmt::parse_float;
 use gqlgate_graphql::{
-    EnumDef, EnumValueDef, ExecContext, FieldDef, FieldError, InputValueDef, Map, ObjectDef, Resolved, Resolver, Row,
-    RowShape, TypeDef, TypeRef, Value,
+    Cost, EnumDef, EnumValueDef, ExecContext, FieldDef, FieldError, InputValueDef, Map, ObjectDef, Resolved, Resolver,
+    Row, RowShape, TypeDef, TypeRef, Value,
 };
 use gqlgate_rbac::Identity;
 
@@ -107,6 +107,7 @@ fn nearest_field(rv: &Arc<RoleView>, ti: &Arc<TableInfo>, col: &Arc<Column>) -> 
     });
     let int = TypeRef::named("Int");
     FieldDef::new(TypeRef::Named(ti.neighbor_name()).non_null().list().non_null(), resolver)
+        .costs(Cost::Page("first"))
         .describe(format!(
             "Rows of {} ordered by vector distance of {} to `to` (nearest first).",
             ti.table.name, col.name

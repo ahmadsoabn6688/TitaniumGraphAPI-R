@@ -92,10 +92,16 @@ enum Rule {
 
 /// Validates a document. An empty result means that it can be executed.
 pub fn validate(schema: &Schema, doc: &Document) -> Vec<GqlError> {
-    run(schema, doc).into_iter().map(|(_, e)| e.or_code(CODE_VALIDATION_FAILED)).collect()
+    validate_with(schema, doc, true)
 }
 
-fn run(schema: &Schema, doc: &Document) -> Vec<(Rule, GqlError)> {
+/// [`validate`], with "Did you mean ...?" suggestions in the messages only
+/// when `suggest` is true.
+pub fn validate_with(schema: &Schema, doc: &Document, suggest: bool) -> Vec<GqlError> {
+    run(schema, doc, suggest).into_iter().map(|(_, e)| e.or_code(CODE_VALIDATION_FAILED)).collect()
+}
+
+fn run(schema: &Schema, doc: &Document, suggest: bool) -> Vec<(Rule, GqlError)> {
     let fragments = Fragments::new(doc);
     let mut errors = Errors::default();
     if fragments.too_deep() {
@@ -112,7 +118,7 @@ fn run(schema: &Schema, doc: &Document) -> Vec<(Rule, GqlError)> {
         fragments: &fragments,
         errors,
         marks: Vec::new(),
-        suggester: Suggester::default(),
+        suggester: if suggest { Suggester::default() } else { Suggester::off() },
         merger: Merger::default(),
         usages: Vec::new(),
         overlaps: HashMap::new(),

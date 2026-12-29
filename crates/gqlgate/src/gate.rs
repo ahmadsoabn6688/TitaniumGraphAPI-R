@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use gqlgate_auth::{DbAllowedRoles, DbRoleResolver, RoleResolver, Verifier};
 use gqlgate_catalog::{Catalog, load_with};
 use gqlgate_config::{Config, format_duration};
-use gqlgate_db::Db;
+use gqlgate_db::{Db, DbOptions, TlsMode};
 use gqlgate_graphql::{ExecContext, Map};
 use gqlgate_server::{Server, State};
 use parking_lot::RwLock;
@@ -213,6 +213,7 @@ impl Gate {
         let watched = self.config_path.clone().filter(|_| server.hot_reload);
         {
             let live = self.generation();
+            warn_development_settings(&live.cfg);
             tracing::info!(
                 addr = %format_args!("http://{addr}{}", server.path),
                 schema = %self.static_cfg.database.schema,
@@ -302,8 +303,8 @@ async fn build_generation(db: &Db, registry: &Registry, cfg: Arc<Config>) -> Res
     let resolver: Option<Arc<dyn RoleResolver>> = match &registry.role_resolver {
         Some(custom) => Some(custom.clone()),
         None if lookup.enabled() => {
-            validate_role_lookup(db, lookup).await?;
-            Some(Arc::new(DbRoleResolver::new(db.clone(), lookup)))
+            let integer_id = validate_role_lookup(db, lookup).await?;
+            Some(Arc::new(DbRoleResolver::new(db.clone(), lookup, integer_id)))
         }
         None => None,
     };
@@ -311,8 +312,8 @@ async fn build_generation(db: &Db, registry: &Registry, cfg: Arc<Config>) -> Res
     // Roles a caller may switch to with the role header, from the identity
     // database (a claim-based list is set up by the verifier itself).
     if cfg.jwt.allowed_roles_from_db() {
-        validate_allowed_roles(db, lookup).await?;
-        verifier.set_allowed_roles(Arc::new(DbAllowedRoles::new(db.clone(), lookup)));
+        let integer_id = validate_allowed_roles(db, lookup).await?;
+        verifier.set_allowed_roles(Arc::new(DbAllowedRoles::new(db.clone(), lookup, integer_id)));
     }
     let state = Arc::new(State::new(cfg.clone(), built, Arc::new(verifier)));
     Ok(Generation { cfg, catalog, state, roles })
@@ -335,6 +336,10 @@ fn reload_compatible(old: &Config, next: &Config) -> Result<(), GateError> {
     if (&server.host, server.port, &server.path) != (&next_server.host, next_server.port, &next_server.path) {
         bail!("reload rejected: server host/port/path changed — restart required");
     }
+    // The listener counts its connections against the limit it started with.
+    if server.max_connections != next_server.max_connections {
+        bail!("reload rejected: server.max_connections changed — restart required");
+    }
     Ok(())
 }
 
@@ -347,6 +352,38 @@ impl Stamp {
     async fn of(path: &Path) -> Self {
         Self(tokio::fs::metadata(path).await.ok().map(|m| (m.modified().ok(), m.len())))
     }
+}
+
+/// Logs one warning per setting that is meant for development only, so that
+/// a production deployment that kept one says so in its first log lines.
+fn warn_development_settings(cfg: &Config) {
+    for setting in development_settings(cfg) {
+        tracing::warn!("development setting on: {setting}");
+    }
+}
+
+fn development_settings(cfg: &Config) -> Vec<&'static str> {
+    let server = &cfg.server;
+    let any_origin = server.cors.enabled && server.cors.allowed_origins.iter().any(|o| o == "*");
+    // Db::open has parsed the same options already, so they parse here.
+    let plain_remote_db =
+        DbOptions::try_from(&cfg.database).is_ok_and(|db| db.tls == TlsMode::Off && !is_loopback(&db.host));
+    [
+        (server.graphiql, "server.graphiql (GET serves the GraphiQL IDE)"),
+        (server.debug, "server.debug (SQL statements are logged with their arguments, which are user data)"),
+        (server.expose_db_errors, "server.expose_db_errors (clients see the database's own error messages)"),
+        (server.hot_reload, "server.hot_reload (edits of the config file take effect while serving)"),
+        (any_origin, "server.cors.allowed_origins \"*\" (any web site may call the API from a browser)"),
+        (cfg.jwt.allow_insecure_secret, "jwt.allow_insecure_secret (the token secret may be a published placeholder)"),
+        (plain_remote_db, "database TLS off for a remote host (add tls=true to database.params)"),
+    ]
+    .into_iter()
+    .filter_map(|(on, setting)| on.then_some(setting))
+    .collect()
+}
+
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn join_host_port(host: &str, port: i64) -> String {
@@ -436,7 +473,7 @@ mod tests {
     #[test]
     fn reload_compatibility() {
         type Case = (&'static str, fn(&mut Config), Option<&'static str>);
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
             ("identical", |_| (), None),
             ("a soft change", |c| c.server.debug = true, None),
             ("the database port", |c| c.database.port = 4001, Some("database connection/schema changed")),
@@ -460,6 +497,7 @@ mod tests {
             ("the listen port", |c| c.server.port = 9090, Some("server host/port/path changed")),
             ("the listen host", |c| c.server.host = "::".into(), Some("server host/port/path changed")),
             ("the path", |c| c.server.path = "/api".into(), Some("server host/port/path changed")),
+            ("the connection limit", |c| c.server.max_connections = 5, Some("server.max_connections changed")),
         ];
         for (name, change, want) in cases {
             let mut next = config();
@@ -501,6 +539,42 @@ mod tests {
             ("jwt.public_key_file: no PEM block found in key.pem", false),
         ] {
             assert_eq!(GateError::new(message).is_not_ready(), want, "{message}");
+        }
+    }
+
+    #[test]
+    fn development_settings_are_named() {
+        let mut c = config();
+        c.database.host = "127.0.0.1".into();
+        assert!(development_settings(&c).is_empty());
+        c.server.graphiql = true;
+        c.server.debug = true;
+        c.server.expose_db_errors = true;
+        c.server.hot_reload = true;
+        c.server.cors.enabled = true;
+        c.server.cors.allowed_origins = vec!["https://app.test".into(), "*".into()];
+        c.jwt.allow_insecure_secret = true;
+        c.database.host = "tidb.internal".into();
+        let named: Vec<&str> = development_settings(&c).iter().map(|s| s.split(' ').next().unwrap()).collect();
+        assert_eq!(
+            named,
+            [
+                "server.graphiql",
+                "server.debug",
+                "server.expose_db_errors",
+                "server.hot_reload",
+                "server.cors.allowed_origins",
+                "jwt.allow_insecure_secret",
+                "database"
+            ]
+        );
+        // TLS, or a database on this machine, is not worth a warning.
+        let mut c = config();
+        c.database.params = "tls=true".into();
+        assert!(development_settings(&c).is_empty());
+        for host in ["localhost", "::1", "127.0.0.2"] {
+            c.database = gqlgate_config::Database { host: host.into(), ..config().database };
+            assert!(development_settings(&c).is_empty(), "{host}");
         }
     }
 

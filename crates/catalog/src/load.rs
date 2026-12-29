@@ -24,19 +24,20 @@ pub struct Options {
     pub views: Vec<String>,
 }
 
-/// The column names of one table (empty if the table does not exist). Unlike
-/// [`load_with`] it works for tables outside the exposed catalog, e.g. an
-/// identity table that is deliberately not published.
-pub async fn table_columns(db: &Db, schema: &str, table: &str) -> Result<BTreeSet<String>, Error> {
+/// The columns of one table, name to lower-case data type ("bigint",
+/// "varchar"); empty if the table does not exist. Unlike [`load_with`] it
+/// works for tables outside the exposed catalog, e.g. an identity table that
+/// is deliberately not published.
+pub async fn table_columns(db: &Db, schema: &str, table: &str) -> Result<BTreeMap<String, String>, Error> {
     let rows = db
         .query(
-            "SELECT column_name FROM information_schema.columns
+            "SELECT column_name, LOWER(data_type) FROM information_schema.columns
              WHERE table_schema = ? AND table_name = ?",
             &[schema.into(), table.into()],
         )
         .await
         .map_err(Error::query(format!("introspect columns of {schema}.{table}")))?;
-    rows.rows.iter().map(|r| text(r, 0)).collect()
+    rows.rows.iter().map(|r| Ok((text(r, 0)?, text(r, 1)?))).collect()
 }
 
 /// Introspects the given schema: its base tables and the views named in

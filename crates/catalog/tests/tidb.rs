@@ -287,7 +287,8 @@ async fn table_and_view_selection() {
 async fn columns_of_any_table() {
     with_db(&["CREATE TABLE people (Id INT, role TEXT)"], |db, schema| async move {
         let got = table_columns(&db, &schema, "people").await.unwrap();
-        assert_eq!(got.iter().map(String::as_str).collect::<Vec<_>>(), ["Id", "role"]);
+        let got: Vec<(&str, &str)> = got.iter().map(|(name, ty)| (name.as_str(), ty.as_str())).collect();
+        assert_eq!(got, [("Id", "int"), ("role", "text")]);
         assert!(table_columns(&db, &schema, "nope").await.unwrap().is_empty());
         assert!(table_columns(&db, "gqlgate_ut_missing", "people").await.unwrap().is_empty());
     })

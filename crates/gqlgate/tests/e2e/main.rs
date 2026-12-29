@@ -16,6 +16,7 @@ mod wsclient;
 mod aggregate;
 mod filter;
 mod filter_joincols;
+mod hardening;
 mod harness_unit;
 mod integrity;
 mod relkeys;

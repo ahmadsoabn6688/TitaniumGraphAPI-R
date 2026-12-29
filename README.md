@@ -10,6 +10,16 @@ drop-in replacement: the same config file, the same GraphQL schema, the same
 HTTP and WebSocket behaviour. What does differ is listed in
 [Differences from the Go version](#differences-from-the-go-version).
 
+**Guides**, written so a developer or an AI agent can follow them step by step:
+
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): deploying with Docker Compose,
+  plain Docker or Kubernetes, against the demo or your own TiDB, plus
+  operations, troubleshooting and a production checklist.
+- [docs/API-GUIDE.md](docs/API-GUIDE.md): for frontend developers. Which query
+  or mutation to use for each UI task (lists, pages, filters, lookups,
+  aggregates, bulk inserts, updates and deletes, subscriptions), errors,
+  nulls, and client code for fetch, Apollo, urql and graphql-ws.
+
 It is built for TiDB: collection reads use keyset cursor pagination on the
 clustered primary key (a range scan without a sort), and it uses TiDB's
 `APPROX_COUNT_DISTINCT`, `AUTO_RANDOM` keys and `VECTOR` distance functions.
@@ -46,7 +56,7 @@ working `signup` / `signin` for the demo schema.
 | Auth & RBAC | alg-pinned JWT verification, role from a claim, the users table or a hook, per-request role selection header, per-role schemas, row filters with `:jwt.<claim>` parameters, column lists, restricted filter surface | `jwt:`, `roles:` | [YAML config](#the-yaml-config), [RBAC semantics](#rbac-semantics), [Role selection](#role-selection-allowed-roles) |
 | Vector search | `<t>_nearest_by_<col>` top-K over `VECTOR` columns (cosine, L2, L1, inner product) | automatic | [Vector search](#vector-search-similarity--nearest) |
 | Extensibility | compiled-in Rust hooks: mutation lifecycle hooks, custom root fields, computed fields on table types, custom role resolution | `hooks/`, `hooks:` | [Custom hooks](#custom-hooks--fields-the-hooks-directory) |
-| Operations | concurrent query root fields, depth limit, body limit, response row/byte limits, query timeout, hot config reload, GraphiQL, health check, Docker image, Kubernetes manifests | `server:` | [Concurrent root fields](#concurrent-root-fields), [Response limits](#response-limits), [Hot reload](#hot-config-reload-dev), [Deployment](#deployment) |
+| Operations | concurrent query root fields, request cost/alias/depth limits, body limit, response row/byte limits, query timeout, concurrency and connection caps, hot config reload, GraphiQL, health check, Docker image, Kubernetes manifests | `server:` | [Concurrent root fields](#concurrent-root-fields), [Request limits](#request-limits), [Response limits](#response-limits), [Hot reload](#hot-config-reload-dev), [Deployment](#deployment) |
 
 ### Compared with Hasura v3
 
@@ -105,7 +115,7 @@ supergraph of data connectors. It covers a useful subset of what Hasura DDN
 - **Safe by construction.** Claim values and client inputs are always bound as
   SQL parameters, identifiers come from `information_schema` and are quoted,
   one JWT algorithm is accepted, depth, body, rows and bytes are limited, and
-  database errors are masked unless `server.debug` is on.
+  database errors are masked unless `server.expose_db_errors` is on.
 
 ## Quickstart
 
@@ -185,8 +195,10 @@ You can also edit `database.*` in the YAML. For a schema other than the demo's
 you need your own `tables:`, `native_queries:` and `roles:` sections as well:
 the gateway checks every name against the real schema and refuses to start when
 a table or column does not exist. Also delete `hooks/src/auth.rs` unless you
-want its `signup` and `signin`: they are written for the demo's `users` table
-and need a role named `anonymous`. A small config to start from:
+want its `signup` and `signin` (then rebuild): they are written for the demo's
+`users` table and need a role named `anonymous`. Until then the config below
+stops at startup with `custom field "signup" allows role "anonymous", which is
+not defined under roles:`. A small config to start from:
 
 ```yaml
 database:
@@ -214,7 +226,7 @@ Without `role_lookup`, `-print-token` takes the role instead of a user id:
 With Rust 1.90 or later and a C compiler (for the cryptography library):
 
 ```sh
-export GQLGATE_JWT_SECRET=dev-secret-change-me-0123456789abcdef
+export GQLGATE_JWT_SECRET="$(openssl rand -base64 48)"
 # load the demo schema into a TiDB on 127.0.0.1:4000 (drops `appdb`)
 cargo run --release -p gqlgate-cmd --bin gqlgate-seed -- -config example/gqlgate.yaml -file example/seed.sql
 cargo run --release -p gqlgate-cmd --bin gqlgate -- -config example/gqlgate.yaml
@@ -230,7 +242,7 @@ demo schema, on `127.0.0.1:4000`.
 | `-config <path>` | the YAML config (default `gqlgate.yaml`) |
 | `-print-token <value>` | print a signed development JWT and exit (HS* only). The value is the user id when `jwt.role_lookup` is configured, otherwise the role |
 | `-claims <json>` | extra claims for `-print-token`, as a JSON object |
-| `-ttl <duration>` | lifetime of that token, such as `1h30m` (default 24 hours) |
+| `-ttl <duration>` | lifetime of that token, such as `1h30m` (default 24 hours; at most `jwt.max_token_lifetime_seconds` when that is set) |
 | `-healthcheck` | ask the gateway on this machine for `/healthz` and exit, 0 = healthy |
 
 One or two dashes work, and so does `-name=value`.
@@ -335,11 +347,20 @@ server:
   port: 8080
   path: /graphql
   graphiql: true           # GET <path> serves GraphiQL; keep off in prod
-  debug: true              # logs SQL+args, exposes DB errors; dev only
+  debug: true              # logs SQL with its arguments (user data); dev only
+  expose_db_errors: true   # clients get the database's error messages; dev only (default false)
+  introspection: true      # __schema/__type and "Did you mean" (default true; roles.<name>.introspection overrides)
   max_query_depth: 15      # -1 disables
-  max_response_rows: 10000 # rows one request may return (0 = unlimited, the default)
-  max_response_bytes: 0    # size cap of the JSON response (0 = unlimited)
+  max_operations: 50       # operation definitions per document (-1 = unlimited)
+  max_aliases: 100         # aliased fields of the operation that runs, fragments expanded (-1 = unlimited)
+  max_query_cost: 50000    # estimated database work of the operation (see "Request limits"; -1 = unlimited)
+  max_response_rows: 10000 # rows one request may return (default 10000; -1 = unlimited)
+  max_response_bytes: 10485760  # size cap of the JSON response (default 10 MiB; -1 = unlimited)
   max_parallel_root_fields: 4  # query root fields run at once (default min(4, max_open_conns/2); 1 = serial)
+  max_concurrent_requests: 40  # GraphQL requests at once, more get 503 (default 4 x max_open_conns; -1 = unlimited)
+  max_connections: 10000   # open client connections, WebSockets included (default 10000; -1 = unlimited; restart to change)
+  read_timeout_seconds: 10 # time to send a request body, else 408 (default 10; -1 = unlimited)
+  hsts_max_age_seconds: 0  # >0 sends Strict-Transport-Security (default 0: TLS usually ends at the proxy)
   hot_reload: true         # watch this file, rebuild in place (dev only)
   reload_interval_seconds: 2
   cors:
@@ -363,11 +384,13 @@ server:
 
 jwt:
   algorithm: HS256         # HS256/384/512, RS256/384/512, ES256/384/512, exactly one
-  secret: ${GQLGATE_JWT_SECRET}   # HS*: min 32 bytes
-  # public_key_file: jwt.pem      # RS*/ES*: PEM public key or certificate
+  secret: ${GQLGATE_JWT_SECRET}   # HS*: min 32 bytes, random: openssl rand -base64 48
+  # allow_insecure_secret: true   # accept a placeholder secret: local demo only (default false)
+  # public_key_file: jwt.pem      # RS*/ES*: PEM public key or certificate (RSA: 2048 bits or more)
   # issuer: my-auth-service       # optional iss check
   # audience: my-api              # optional aud check
-  leeway_seconds: 30
+  leeway_seconds: 30       # clock skew allowed for exp, nbf and iat (at most 300)
+  max_token_lifetime_seconds: 86400  # refuse tokens valid for longer from now (default 0 = no cap)
   anonymous_role: anonymous # role used when no Authorization header; omit to require auth
 
   # Role resolution, pick ONE:
@@ -378,6 +401,7 @@ jwt:
     id_claim: sub          # JWT claim (dot path) holding the user id
     id_column: id          # matched against the id claim
     role_column: role      # its value must be one of the roles below
+    active_column: is_active   # optional: users whose value is not true are refused (default "": no check)
     username_column: username  # your signup service's columns, verified to
     password_column: password  # exist at startup; set to "" to skip the check
     cache_seconds: 0       # >0 caches id->role; 0 = fresh lookup every request
@@ -454,6 +478,7 @@ native_queries:            # optional parameterized SQL root fields (see "Native
 
 roles:
   <role-name>:
+    introspection: false   # overrides server.introspection for this role (optional)
     tables:
       "<table-or-*>":      # "*" is the fallback for tables not named explicitly
         select: true|false|{...}   # same shape for insert/update/delete
@@ -549,9 +574,26 @@ Issue tokens signed with the configured algorithm/secret. With `role_lookup`
 
 Your signup service owns the identity table: it inserts `username /
 password(hash) / role` rows and issues the JWTs; gqlgate verifies at startup
-that those columns exist (the contract), reads **only** the role column at
-request time, and never touches passwords. A request whose id has no row (a
-deleted user) is rejected with 403 immediately.
+that those columns exist (the contract), reads **only** the role column (and
+the `active_column`, when set) at request time, and never touches passwords.
+A request whose id has no row (a deleted user) is rejected with 403
+immediately.
+
+- **Deactivating a user.** With `role_lookup.active_column` (for example
+  `is_active`), a user whose column is `0`, `false` or `NULL` is refused
+  exactly like a deleted one (403, `no identity found …`), on the next HTTP
+  request and on the next WebSocket re-check (`reauth_interval_seconds`
+  closes the socket with 4403). With `cache_seconds` the refusal waits for
+  the cached lookup to expire. Without an active column a deactivated user
+  keeps the access its token gives until the token expires.
+- **The user id must fit the id column.** When `id_column` is an integer
+  column (checked in the catalog at startup), the id claim must be a JSON
+  integer or a string of decimal digits (`7`, `"7"`, `"-7"`); anything else
+  (`"7 OR 1=1"`, `"7abc"`, `" 7"`) is answered 401 like a bad token, instead
+  of being handed to the database, which would cast it to user 7. The same
+  holds for the allowed-roles lookups.
+- **Lookup failures say little.** A failed identity query answers
+  `role lookup failed` (403); the database's message goes to the log.
 
 With `role_claim` mode instead, the token itself carries the role:
 
@@ -561,8 +603,24 @@ With `role_claim` mode instead, the token itself carries the role:
 
 In both modes:
 
-- `exp` is **required** (tokens without expiry are rejected). `nbf` is checked
-  when present, and `iss` / `aud` when configured.
+- `exp` is **required** (tokens without expiry are rejected). `nbf` and `iat`
+  are checked when present (an `iat` in the future, beyond
+  `leeway_seconds`, is refused), and `iss` / `aud` when configured.
+- `jwt.max_token_lifetime_seconds` (default 0, no cap) refuses tokens whose
+  `exp` lies further from now than that (plus the leeway), whatever their
+  `iat` says, so that a token minted with a far-away expiry cannot be used for
+  ever. Tokens signed by the gateway itself (`-print-token`,
+  `Gate::sign_token`) get that lifetime when it is shorter than their default
+  of 24 hours.
+- `leeway_seconds` may be at most 300.
+- An HS* `secret` must be at least 32 bytes and must not look like a
+  placeholder: one containing `change-me`, `changeme`, `replace-me` or
+  `example`, or with fewer than 10 distinct characters, stops the start with
+  a message saying how to generate one (`openssl rand -base64 48`).
+  `jwt.allow_insecure_secret: true` accepts it anyway; the demo
+  `gqlgate.yaml` sets it because docker compose passes the published
+  `dev-secret-change-me-…` value. Never set it elsewhere.
+- RS* public keys must have 2048 to 8192 bits.
 - The resolved role must be one of the configured roles, or the request is
   rejected with 403.
 - All claims are available to filters/presets as `:jwt.<path>`
@@ -588,6 +646,7 @@ jwt:
 
 ```http
 POST /graphql
+Content-Type: application/json
 Authorization: Bearer <jwt: {"sub": 1, "role": "author", "roles": ["editor"], "exp": …}>
 X-Gqlgate-Role: editor
 
@@ -1152,7 +1211,8 @@ cmd/gqlgate/         the commands: gqlgate (serve, -print-token, -healthcheck)
 crates/
   gqlgate/           the library: Gate (open, reload, serve, startup retry),
                      Registry, prelude, logging; tests/e2e is the end-to-end suite
-  server/            HTTP, GraphiQL (embedded), CORS, depth and size limits,
+  server/            HTTP, GraphiQL (embedded), CORS, request limits (depth,
+                     cost, aliases, concurrency, timeouts), security headers,
                      WebSocket subscriptions (graphql-transport-ws)
   schema/            per-role GraphQL schema, parameterized SQL, where/filter
                      surface, dataloader, keyset pagination, aggregates, vector
@@ -1456,8 +1516,9 @@ server:
   reload_interval_seconds: 2
 ```
 
-Connection settings (including `max_open_conns` / `max_idle_conns`) and the
-listen host/port/path can't change this way (they need a new pool or listener);
+Connection settings (including `max_open_conns` / `max_idle_conns`), the
+listen host/port/path and `server.max_connections` can't change this way (they
+need a new pool or listener);
 such a change is rejected and the previous config keeps serving. So is a file
 that does not load or does not fit the database. Applications that embed the
 gateway can also call `gate.reload().await` (e.g. on SIGHUP). Keep `hot_reload`
@@ -1474,10 +1535,11 @@ connection limits apply from the next connection or operation.
 
 ## Querying it (React or any client)
 
-The API is plain GraphQL over `POST <path>`, so any client works: `fetch`,
-Apollo Client, urql, graphql-request. Send the JWT your signup service issued
-in the `Authorization` header; the role (and thus the visible schema) follows
-from it.
+The API is plain GraphQL over `POST <path>` with a JSON body
+(`Content-Type: application/json`, which every GraphQL client sends), so any
+client works: `fetch`, Apollo Client, urql, graphql-request. Send the JWT your
+signup service issued in the `Authorization` header; the role (and thus the
+visible schema) follows from it.
 
 ```ts
 const res = await fetch("http://localhost:8080/graphql", {
@@ -1833,6 +1895,7 @@ geo, store coordinates as columns and filter with a bounding box
 nearest-neighbor query per column.
 
 ```graphql
+# in the demo, as admin (token 4)
 query { documents_nearest_by_embedding(to: "[1,2,3]", metric: COSINE, first: 5) {
   node { id title }
   distance
@@ -2065,7 +2128,8 @@ so a client can react without parsing messages:
 | `json_shape_mismatch` | stored JSON does not fit its declared [`json_type`](#typed-json-columns) |
 | `hook_error` | a hook (lifecycle hook, custom field, object field) returned an error without a code of its own; a hook's own code (`FieldError::coded`) is kept |
 | `internal_error` | a fault of the gateway, not of the request: a panic, a broken invariant (the text is logged) |
-| `bad_request`, `unauthorized`, `forbidden`, `method_not_allowed`, … | a request refused before execution, with that HTTP status (the status's reason phrase in snake case): an unreadable body, no query, too deep a query, a missing or invalid token, a role that is not allowed. Over a WebSocket the same refusals have the same codes, plus `too_many_requests` (subscription limits) and `service_unavailable` (no execution slot in time, re-authentication busy) |
+| `invalid_credentials`, `too_many_attempts`, `account_disabled` | the sample `signin` hook (`hooks/src/auth.rs`): an unknown username or wrong password, a username locked after repeated failures, a disabled account |
+| `bad_request`, `query_too_complex`, `introspection_disabled`, `unauthorized`, `forbidden`, `method_not_allowed`, `request_timeout`, `unsupported_media_type`, `too_many_requests`, `service_unavailable` | a request refused before it runs, with an HTTP status other than 200 (see the table below). A refusal without a more specific code has the status's reason phrase in snake case. Over a WebSocket the same refusals have the same codes, plus `too_many_requests` (subscription limits) and `service_unavailable` (no execution slot in time, re-authentication busy) |
 
 ```json
 { "data": { "insert_users_one": null },
@@ -2075,11 +2139,12 @@ so a client can react without parsing messages:
 
 Messages are fixed, safe texts: the database's own message (which can quote
 the conflicting value, key names or SQL) is logged server-side and only
-returned with `server.debug: true`, which also adds `db_error_number`. The
-same mapping covers errors raised at `COMMIT` (e.g. an optimistic-transaction
-write conflict). Errors returned by hooks keep their message, and their code
-if they set one (`FieldError::coded("payment_declined", "…")`); otherwise they
-get `hook_error`.
+returned with `server.expose_db_errors: true`, which also adds
+`db_error_number` (`server.debug` only logs). The same mapping covers errors
+raised at `COMMIT` (e.g. an optimistic-transaction write conflict). Errors
+returned by hooks keep their message, and their code if they set one
+(`FieldError::coded("payment_declined", "…")`); otherwise they get
+`hook_error`.
 
 Two flags in `extensions` tell a client not to repeat a write blindly:
 
@@ -2093,10 +2158,83 @@ Two flags in `extensions` tell a client not to repeat a write blindly:
   `COMMIT`, so the write may or may not have been applied.
 
 GraphQL errors come with HTTP status 200. A request that never reaches
-execution gets another status and `{"errors": [...]}`: 400 for a malformed
-body, a missing query or too deep a query, 401 for a missing or invalid token,
-403 for a role that is not allowed, 405 for methods other than POST (a GET that
-accepts HTML gets GraphiQL, if it is on).
+execution gets another status and `{"errors": [...]}`:
+
+| Status | `extensions.code` | Cause |
+|---|---|---|
+| 400 | `bad_request` | a malformed body, a JSON array (batched requests are not supported), a missing query |
+| 400 | `query_too_complex` | over `max_query_depth`, `max_operations`, `max_aliases` or `max_query_cost` ([Request limits](#request-limits)) |
+| 400 | `introspection_disabled` | `__schema` or `__type` for a role without introspection |
+| 401 | `unauthorized` | a missing or invalid token |
+| 403 | `forbidden` | a role that is not allowed |
+| 405 | `method_not_allowed` | a method other than POST (a GET that accepts HTML gets GraphiQL, if it is on) |
+| 408 | `request_timeout` | the body did not arrive within `read_timeout_seconds` |
+| 415 | `unsupported_media_type` | a POST whose `Content-Type` is not `application/json` |
+| 503 | `too_many_requests` | `max_concurrent_requests` are running; comes with `Retry-After: 1` |
+
+### Request limits
+
+Before a request runs, the operation it asks for is measured, fragments
+expanded, and refused with 400 and `extensions.code: query_too_complex` (the
+message names the limit and the value) when it is over one of these:
+
+```yaml
+server:
+  max_query_depth: 15     # nesting of selections, in every operation of the document
+  max_operations: 50      # operation definitions in the document
+  max_aliases: 100        # aliased fields of the operation that runs
+  max_query_cost: 50000   # estimated database work of the operation that runs
+```
+
+**The cost model.** Every field that reads the database costs 1 for each
+object it is resolved on, and a field that reads a page of rows multiplies
+what it selects by the page size. So a field costs the product of the page
+sizes of the lists above it:
+
+| Field | Costs | Multiplies its selections by |
+|---|---|---|
+| root `<t>_connection`, `<t>_list`, native queries and their connections, `<t>_nearest_by_<col>` | 1 | its `first` / `limit` |
+| array relationship (`posts`) | 1 per parent | its `limit` |
+| `_by_pk`, unique-key lookups, object relationships, `<t>_aggregate` (root and nested), mutations | 1 (per parent) | 1 |
+| columns, `nodes`, `page_info`, `total_count`, aggregate values, `__typename`, introspection, custom (hook) fields | 0 | 1 |
+
+A page size is the field's `first` or `limit` (a literal, or a variable's
+value or default), else `schema_gen.default_page_size`, never more than
+`max_page_size`, just as the resolvers use them. `@skip` and `@include` are
+not taken into account: the estimate is an upper bound. Examples with the
+defaults (pages of 25, at most 200):
+
+| Query | Cost |
+|---|---|
+| `{ posts_by_pk(id: 1) { title author { name } } }` | 2 |
+| `{ posts_connection(first: 10) { nodes { title author { name } comments_aggregate { count } } } }` | 1 + 10 x 2 = 21 |
+| `{ users_connection { nodes { posts { comments { body } } } } }` | 1 + 25 x (1 + 25 x 1) = 651 |
+| `{ users_connection(first: 200) { nodes { posts(limit: 200) { comments(limit: 200) { body } } } } }` | 1 + 200 x (1 + 200 x 1) = 40201 |
+| the same with `author { name }` next to `comments` | 1 + 200 x (1 + 200 x 2) = 80201: refused |
+
+Typical application queries cost well under 1000; the default of 50000 lets
+a full page of 200 carry a nested page of 200 (40201) and stops anything
+much larger. Aliases are counted on their own (`max_aliases`): twenty aliased
+copies of an aggregate cost only 20, yet each is a full table scan. All four
+limits are read per request, so a hot reload changes them; -1 turns one off.
+
+Besides what a request asks for, the gateway bounds how many it serves and
+how long a client may take:
+
+- **`max_concurrent_requests`** (default 4 x `database.max_open_conns`):
+  GraphQL requests over HTTP being validated or run at once. One more is
+  answered at once with 503, `too_many_requests` and `Retry-After: 1`, rather
+  than queued behind the pool. `/healthz` and WebSockets (which have their own
+  limits, see Subscriptions) do not count.
+- **`read_timeout_seconds`** (default 10): the time a client has to send a
+  request body, after the 10 seconds it has for the header. A slower one is
+  answered 408 and disconnected.
+- **`max_connections`** (default 10000): open client connections, WebSockets
+  included. At the limit the gateway stops accepting, and new connections
+  wait in the listen backlog until one ends. Fixed at startup: a reload that
+  changes it is rejected.
+- Idle HTTP/2 connections are pinged every 30 seconds and closed when a ping
+  is not answered within 10.
 
 ### Response limits
 
@@ -2106,8 +2244,8 @@ request:
 
 ```yaml
 server:
-  max_response_rows: 10000   # rows one request may return (0 = unlimited)
-  max_response_bytes: 8388608  # size of the encoded JSON response (0 = unlimited)
+  max_response_rows: 10000     # rows one request may return (the default; -1 = unlimited)
+  max_response_bytes: 8388608  # size of the encoded JSON response (default 10485760; -1 = unlimited)
 ```
 
 - **Rows** counts every row a request returns: connection nodes, `_by_pk` and
@@ -2125,8 +2263,10 @@ server:
 - **Bytes** replaces a larger response with a single `response_too_large`
   error (with the same message and `mutation_applied` flag when a mutation
   was nonetheless applied).
-- Both default to 0 (unlimited). They are read per request, so a hot reload
-  changes them.
+- Without the key, rows default to 10000 and bytes to 10 MiB (10485760).
+  `-1` turns a limit off; so does `0`, which is how a config said
+  "unlimited" when that was the default. They are read per request, so a hot
+  reload changes them.
 
 ## Custom hooks & fields (the `hooks/` directory)
 
@@ -2312,8 +2452,13 @@ user 65532. The layers are ordered so that a changed hook recompiles only
 docker build -t gqlgate .
 docker run --rm -p 8080:8080 --add-host host.docker.internal:host-gateway \
   -v "$PWD/gqlgate.yaml:/etc/gqlgate/gqlgate.yaml:ro" \
-  -e GQLGATE_JWT_SECRET=dev-secret-change-me-0123456789abcdef gqlgate
+  -e GQLGATE_DB_HOST=host.docker.internal \
+  -e GQLGATE_JWT_SECRET="$(openssl rand -base64 48)" gqlgate
 ```
+
+The root `gqlgate.yaml` names the compose service `tidb` as its host;
+`GQLGATE_DB_HOST` points it at a TiDB on your machine instead (or give your
+TiDB's address).
 
 On a machine short of memory, limit the compile jobs with
 `--build-arg CARGO_BUILD_JOBS=2`. The config is not baked in: mount it at
@@ -2325,10 +2470,13 @@ The gateway speaks plain HTTP (HTTP/1.1, and HTTP/2 without TLS). Terminate TLS
 in front of it. It stops on ctrl-c or SIGTERM: it stops accepting, closes
 subscriptions, and gives open requests 5 seconds.
 
-Before going to production, turn off `server.graphiql`, `server.debug` and
-`server.hot_reload`, set your own `GQLGATE_JWT_SECRET`, set
-`server.max_response_rows`, and use a database user with only the rights the
-roles need.
+Before going to production, turn off `server.graphiql`, `server.debug`,
+`server.expose_db_errors` and `server.hot_reload`, remove
+`jwt.allow_insecure_secret`, set your own `GQLGATE_JWT_SECRET`, review
+`server.max_response_rows` / `max_response_bytes`, and use a database user
+with only the rights the roles need. At startup the gateway logs one warning
+per development setting that is still on (those, CORS allowing `*`, and an
+unencrypted connection to a database that is not on the same machine).
 
 ### Kubernetes
 
@@ -2533,8 +2681,8 @@ reason).
   `VECTOR` columns for similarity search.
 - Schema is introspected once at startup (or on hot reload); restart after DDL
   changes that aren't picked up by a reload.
-- GraphiQL loads its JS/CSS (and the `graphql-ws` client it uses for
-  subscriptions) from unpkg.com (needs internet in dev).
+- GraphiQL loads its code (GraphiQL 6, React and the `graphql-ws` client it
+  uses for subscriptions) from esm.sh, so it needs internet access in dev.
 - Relationship filters nest at most 8 levels; custom operators take a single
   scalar argument (no list arguments).
 - A role's select filter that doesn't resolve against its own table (see RBAC
@@ -2570,6 +2718,17 @@ cursors are meant to be the same, so that a gateway can be replaced without
 changing its clients. These things differ on purpose.
 
 **Corrections** (behaviour that changes on purpose: the Go version was wrong)
+
+- **Security defaults.** A placeholder JWT secret stops the start (unless
+  `jwt.allow_insecure_secret`), `leeway_seconds` is at most 300, an `iat` in
+  the future is refused, RS* keys need 2048 bits, an integer identity id
+  column takes only integer user ids, and response limits default to 10000
+  rows and 10 MiB. `server.debug` no longer sends database messages to
+  clients (that is `server.expose_db_errors`), and a failed role lookup no
+  longer answers with the database's message. New, off by default:
+  `jwt.max_token_lifetime_seconds` and `jwt.role_lookup.active_column`. See
+  [JWT contract](#jwt-contract-for-your-signup-service) and
+  [Response limits](#response-limits).
 
 - **A null in a filter no longer matches every row.** The Go version dropped
   input-object fields whose variable was `null`, so `{id: {_eq: $id}}` with
@@ -2647,7 +2806,19 @@ See [Null values and variables](#null-values-and-variables).
 - **A misspelled key in a permission** (`colums:`) is reported in the startup
   log. The Go version ignores it silently.
 - **Large and hostile queries** are bounded: nesting of 500 levels and the
-  work spent on validation, besides `max_query_depth`.
+  work spent on validation, besides `max_query_depth`, and the new
+  `max_operations`, `max_aliases` and `max_query_cost`
+  ([Request limits](#request-limits)). With their defaults, a document of
+  more than 50 operations, an operation of more than 100 aliases or one that
+  would read pages of 200 rows three levels deep is refused where the Go
+  version ran it.
+- **Request limits and response headers.** At most
+  `max_concurrent_requests` GraphQL requests run at once (503 beyond),
+  request bodies must arrive within `read_timeout_seconds` (408),
+  connections are capped by `max_connections`, every response carries
+  `Cache-Control: no-store`, `Referrer-Policy: no-referrer`,
+  `X-Frame-Options: DENY` and a Content-Security-Policy, and introspection
+  can be turned off (`server.introspection`, per role).
 - **Panics in your code** answer "internal error"; the text is only logged.
 - **Hot reload** also applies a changed `server.debug` to the log level and a
   changed secret to `sign_token`, and does not miss an edit made while the
@@ -2670,8 +2841,8 @@ See [Null values and variables](#null-values-and-variables).
   a role resolver gets only the claims, not the request context.
 - **Tokens must be strict base64url.** A token whose last character carries
   stray bits is rejected; Go accepts it.
-- **RSA keys** above 8192 bits, and keys of 1024 to 2047 bits with RS384, are
-  not supported.
+- **RSA keys** above 8192 bits, and keys below 2048 bits (Go takes 1024 bits
+  with RS256 and RS512), are not supported.
 - **JSON**: `<`, `>` and `&` are not escaped as `\u003c` and so on in GraphQL
   responses (the decoded value is the same), and request JSON may nest at most
   512 levels.
@@ -2682,12 +2853,50 @@ See [Null values and variables](#null-values-and-variables).
 - **A request that contains SDL** (`type X { … }` and the like) is refused
   with `GraphQL cannot execute a request containing a …` also when that SDL
   uses an unknown directive; the Go version named the directive instead.
+- **A POST needs `Content-Type: application/json`** (with or without a
+  charset); anything else gets 415 `unsupported_media_type`. The Go version
+  read any body as JSON, so a cross-site form or `text/plain` request (which a
+  browser sends without a CORS preflight) could run a query or mutation.
+- **Request errors carry codes.** The 400 answers to a malformed body or a
+  missing query have `extensions.code: bad_request`, and the one to too deep
+  a query `query_too_complex`; the messages are the same.
+- **A batched request** (a JSON array) is answered `batched requests are not
+  supported: send one operation per request` (400, `bad_request`), not with
+  the Go type name `json: cannot unmarshal array into Go value of type
+  server.graphqlRequest`.
 - **Message texts** that quote the Go database driver or Go type names differ in
   a few places. Match on `extensions.code`, not on texts.
 
 ## Hardening notes
 
-What the gateway takes care of: all client input and JWT claim values are bound
+### Security defaults
+
+- POST bodies are read only when declared `application/json` (no
+  cross-site form or `text/plain` requests), up to 1 MiB, within 10 seconds
+  (`read_timeout_seconds`); request headers within 10 seconds.
+- A request is refused before it runs when it nests deeper than 15, has more
+  than 50 operations, more than 100 aliases or costs more than 50000
+  ([Request limits](#request-limits)).
+- At most 4 x `max_open_conns` GraphQL requests run at once (503 beyond), at
+  most 10000 connections are open, and dead HTTP/2 connections are found by
+  pings.
+- Every response carries `X-Content-Type-Options: nosniff`,
+  `Cache-Control: no-store`, `Referrer-Policy: no-referrer`,
+  `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors
+  'none'`; the GraphiQL page gets a policy that allows only its CDN
+  (esm.sh) and this host. `Strict-Transport-Security` is off until
+  `hsts_max_age_seconds` is set (set it, or have the TLS proxy set it).
+- GraphiQL is off unless `server.graphiql: true`. Introspection is on by
+  default for compatibility: set `server.introspection: false` (or per role,
+  `roles.<name>.introspection`) to refuse `__schema` and `__type` and leave
+  "Did you mean …" out of validation errors. The schema is then no longer
+  handed out, though a persistent caller can still probe for names.
+- Response rows and bytes are unlimited by default (`max_response_rows`,
+  `max_response_bytes`): set them for public APIs.
+
+### What else the gateway takes care of
+
+All client input and JWT claim values are bound
 as SQL parameters (never interpolated, not even keyset cursor keys, which TiDB
 compares exactly against BIGINT PKs); the query-depth check measures each
 fragment once, so a small fan-out fragment document can't cause exponential
@@ -2698,7 +2907,7 @@ inside relationship filters, where each role filter is verified at startup to
 bind only to its own table); LIKE wildcards in literal string operators are
 escaped; aggregate and relationship selections are computed correctly even when
 the client wraps them in fragments; vector search skips NULL-vector rows; DB
-errors are masked from clients unless `server.debug` is on; and identifier/name
+errors are masked from clients unless `server.expose_db_errors` is on; and identifier/name
 collisions are rejected at startup rather than silently dropping an operation.
 Native query arguments are bound per use (a `:name` is never spliced into the
 SQL), the statement must be a single `SELECT`/`WITH` and only ever runs as a
@@ -2725,3 +2934,20 @@ per-caller and gateway-wide caps (unauthenticated sockets against a separate
 pending cap), shares a bounded number of pooled connections with the other
 polls, and closes when its token expires, a periodic re-check of the token and
 role lookup fails, or a reload disables subscriptions.
+
+Authentication is hardened too: placeholder and low-variety HS* secrets stop
+the start, RSA keys need 2048 bits, `leeway_seconds` is capped at 300 and
+future `iat` values are refused, `jwt.max_token_lifetime_seconds` can cap how
+long a token stays valid, `jwt.role_lookup.active_column` locks deactivated
+users out on their next request and WebSocket re-check, an integer identity
+id column only matches integer user ids (no `"1 OR 1=1"` cast to user 1), and
+identity lookup failures do not reveal the database's message. The demo's
+`signin` hook answers an unknown user and a wrong password alike and in the
+same time, says "account is disabled" only after a correct password, and
+refuses a username for 5 minutes after 5 failures (per process; put a rate
+limit per client address in front of the gateway too); the codes
+`invalid_credentials`, `account_disabled` and `too_many_attempts` tell
+these apart without the message. The demo
+`gqlgate.yaml` is for development: it turns on GraphiQL, `debug`,
+`expose_db_errors`, hot reload, CORS `*` and `allow_insecure_secret`, and the
+gateway warns about each of them at startup.

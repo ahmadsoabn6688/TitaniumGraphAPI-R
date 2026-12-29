@@ -46,7 +46,14 @@ fn outcome(v: &TokenVerifier, token: &str) -> String {
 
 /// The verifier of the golang-jwt test keys.
 fn with_key(algorithm: &str, key: Key) -> TokenVerifier {
-    TokenVerifier { algorithm: algorithm.into(), key, leeway: 0, issuer: String::new(), audience: String::new() }
+    TokenVerifier {
+        algorithm: algorithm.into(),
+        key,
+        leeway: 0,
+        max_lifetime: 0,
+        issuer: String::new(),
+        audience: String::new(),
+    }
 }
 
 /// golang-jwt's own test tokens, made by it with every algorithm.
@@ -217,6 +224,7 @@ fn claims() {
     let full = verifier("me", "you", 0);
     let expired = "token is expired";
     let early = "token is not valid yet";
+    let unissued = "token used before issued";
     let no = |claim: &str| format!("token is missing required claim: {claim} claim is required");
     let bad = |claim: &str| format!("invalid type for claim: {claim} is invalid");
     let (no_iss, no_aud) = (no("iss"), no("aud"));
@@ -253,9 +261,12 @@ fn claims() {
         (r#"{"exp":4102444800,"nbf":1e300,"iss":"me","aud":"you"}"#, early, early),
         (r#"{"exp":4102444800,"nbf":-1e300,"iss":"me","aud":"you"}"#, ok, ok),
         (r#"{"exp":4102444800,"nbf":null,"iss":"me","aud":"you"}"#, &bad("nbf"), &bad("nbf")),
-        // iat is not looked at.
-        (r#"{"exp":4102444800,"iat":4102444000,"iss":"me","aud":"you"}"#, ok, ok),
-        (r#"{"exp":4102444800,"iat":"x","iss":"me","aud":"you"}"#, ok, ok),
+        // iat is optional, but may not lie in the future.
+        (r#"{"exp":4102444800,"iat":1700000000,"iss":"me","aud":"you"}"#, ok, ok),
+        (r#"{"exp":4102444800,"iat":0,"iss":"me","aud":"you"}"#, ok, ok),
+        (r#"{"exp":4102444800,"iat":1700000001,"iss":"me","aud":"you"}"#, unissued, unissued),
+        (r#"{"exp":4102444800,"iat":1e300,"iss":"me","aud":"you"}"#, unissued, unissued),
+        (r#"{"exp":4102444800,"iat":"x","iss":"me","aud":"you"}"#, &bad("iat"), &bad("iat")),
         // aud
         (r#"{"exp":4102444800,"iss":"me","aud":["x","you"]}"#, ok, ok),
         (r#"{"exp":4102444800,"iss":"me","aud":["x"]}"#, ok, "token has invalid audience"),
@@ -281,9 +292,9 @@ fn claims() {
             &format!("{expired}, {early}, token has invalid audience, token has invalid issuer"),
         ),
         (
-            r#"{"exp":[],"nbf":{},"iss":[],"aud":[1]}"#,
-            &format!("{}, {}", bad("exp"), bad("nbf")),
-            &format!("{}, {}, {bad_aud}, {bad_iss}", bad("exp"), bad("nbf")),
+            r#"{"exp":[],"iat":4102444800,"nbf":{},"iss":[],"aud":[1]}"#,
+            &format!("{}, {unissued}, {}", bad("exp"), bad("nbf")),
+            &format!("{}, {unissued}, {}, {bad_aud}, {bad_iss}", bad("exp"), bad("nbf")),
         ),
     ];
     for (claims, want, want_full) in cases {
@@ -316,8 +327,49 @@ fn leeway() {
         assert_eq!(outcome(&none, &token).is_empty(), valid_none, "nbf {distance}");
         assert_eq!(outcome(&some, &token).is_empty(), valid_some, "nbf {distance}");
     }
+    for (distance, valid_none, valid_some) in [(0, true, true), (1, false, true), (30, false, true), (31, false, false)]
+    {
+        let token = raw(HEADER, format!(r#"{{"exp":4102444800,"iat":{}}}"#, NOW + distance));
+        assert_eq!(outcome(&none, &token).is_empty(), valid_none, "iat {distance}");
+        assert_eq!(outcome(&some, &token).is_empty(), valid_some, "iat {distance}");
+    }
     let huge = verifier("", "", i64::MAX);
-    assert_eq!(outcome(&huge, &raw(HEADER, r#"{"exp":1,"nbf":4102444800}"#)), "");
+    assert_eq!(outcome(&huge, &raw(HEADER, r#"{"exp":1,"nbf":4102444800,"iat":4102444800}"#)), "");
+}
+
+/// jwt.max_token_lifetime_seconds caps how long from now a token may still be
+/// valid, whatever its iat says; the leeway allows for the issuer's clock.
+#[test]
+fn max_token_lifetime() {
+    let capped = |leeway: i64| {
+        let cfg = Jwt {
+            algorithm: "HS256".into(),
+            secret: SECRET.into(),
+            leeway_seconds: leeway,
+            max_token_lifetime_seconds: 3600,
+            ..Jwt::default()
+        };
+        TokenVerifier::new(&cfg).unwrap()
+    };
+    let too_late =
+        "token has invalid claims: token expires too late (more than jwt.max_token_lifetime_seconds = 3600 from now)";
+    for (leeway, exp, iat, want) in [
+        (0, NOW + 3600, None, ""),
+        (0, NOW + 3601, None, too_late),
+        (0, NOW + 3601, Some(NOW - 10), too_late),
+        (0, NOW + 3600, Some(NOW - 7 * 24 * 3600), ""),
+        (30, NOW + 3630, None, ""),
+        (30, NOW + 3631, None, too_late),
+        (0, 4102444800, Some(NOW), too_late),
+    ] {
+        let claims = match iat {
+            Some(iat) => format!(r#"{{"exp":{exp},"iat":{iat}}}"#),
+            None => format!(r#"{{"exp":{exp}}}"#),
+        };
+        assert_eq!(outcome(&capped(leeway), &raw(HEADER, &claims)), want, "{claims} leeway {leeway}");
+    }
+    // Without a cap any expiry goes.
+    assert_eq!(outcome(&verifier("", "", 0), &raw(HEADER, r#"{"exp":4102444800}"#)), "");
 }
 
 #[test]
@@ -463,6 +515,17 @@ fn signed_tokens_verify() {
         let token = sign_token(&cfg, object(given)).unwrap();
         let claims = TokenVerifier::new(&cfg).unwrap().verify(&token, now).unwrap();
         assert_eq!(to_json_string(&Value::Map(claims)), r#"{"aud":"you","exp":4102444800,"iat":1,"iss":"me"}"#);
+    }
+}
+
+/// Signed tokens fit jwt.max_token_lifetime_seconds when it is below a day.
+#[test]
+fn signed_tokens_respect_the_max_lifetime() {
+    for (max, want) in [(600, 600), (24 * 60 * 60, 24 * 60 * 60), (7 * 24 * 60 * 60, 24 * 60 * 60)] {
+        let cfg = Jwt { max_token_lifetime_seconds: max, ..signing_config("HS256") };
+        let token = sign_token(&cfg, object(r#"{"sub":7}"#)).unwrap();
+        let claims = TokenVerifier::new(&cfg).unwrap().verify(&token, unix_now()).unwrap();
+        assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), want, "{max}");
     }
 }
 

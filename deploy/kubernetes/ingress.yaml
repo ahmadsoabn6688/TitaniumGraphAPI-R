@@ -11,6 +11,11 @@ metadata:
     # 60 s without traffic. Other controllers have settings of their own.
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    # Refuse oversized bodies at the edge (gqlgate's own limit is 1 MiB) and
+    # cap requests per client address; tune the rate to your traffic.
+    nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+    nginx.ingress.kubernetes.io/limit-rps: "50"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "4"
 spec:
   ingressClassName: nginx
   tls:

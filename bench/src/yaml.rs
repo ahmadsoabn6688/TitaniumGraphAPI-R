@@ -4,8 +4,8 @@
 use std::fmt::Write;
 
 /// The value `${GQLGATE_JWT_SECRET}` expands to: every shipped config needs
-/// one of at least 32 bytes.
-pub const JWT_SECRET: &str = "bench-secret-bench-secret-bench-secret";
+/// one of at least 32 bytes that does not look like a placeholder.
+pub const JWT_SECRET: &str = "bench-0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// The configs shipped in the repository: name and text.
 pub fn shipped() -> Vec<(&'static str, String)> {

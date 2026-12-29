@@ -16,6 +16,7 @@ use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, Sleep};
 
@@ -26,6 +27,13 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a shutdown waits for requests and WebSockets to finish.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often an HTTP/2 connection is pinged, and how long the answer may
+/// take: a client that vanished without closing its connection (or keeps it
+/// idle forever) would otherwise hold it until the TCP keep-alive of the
+/// operating system gives up, hours later.
+const H2_PING_INTERVAL: Duration = Duration::from_secs(30);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Server {
     /// Serves connections until `shutdown` completes, then stops accepting,
@@ -45,16 +53,29 @@ impl Server {
         // hyper's own header timeout also runs while a kept-alive connection
         // is idle, which breaks the connection pools of clients and proxies.
         http.http1().header_read_timeout(None);
-        http.http2().timer(TokioTimer::new()).max_concurrent_streams(250);
+        http.http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(250)
+            .keep_alive_interval(H2_PING_INTERVAL)
+            .keep_alive_timeout(H2_PING_TIMEOUT);
         let graceful = GracefulShutdown::new();
         let mut connections = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
         let mut backoff = Duration::ZERO;
         loop {
-            let accepted = tokio::select! {
+            // At server.max_connections, connections wait in the listen
+            // backlog until one ends.
+            let next = async {
+                let slot = match &self.connections {
+                    Some(slots) => slots.clone().acquire_owned().await.ok(),
+                    None => None,
+                };
+                (slot, listener.accept().await)
+            };
+            let (slot, accepted) = tokio::select! {
                 _ = &mut shutdown => break,
                 Some(_) = connections.join_next() => continue,
-                a = listener.accept() => a,
+                a = next => a,
             };
             let (stream, peer) = match accepted {
                 Ok(a) => a,
@@ -76,7 +97,7 @@ impl Server {
             // Responses are written in one piece; waiting to fill a packet
             // only adds latency.
             let _ = stream.set_nodelay(true);
-            let connection = self.connection(&http, stream, peer, header_timeout);
+            let connection = self.connection(&http, Socket { stream, _slot: slot }, peer, header_timeout);
             let connection = graceful.watch(connection);
             connections.spawn(async move {
                 if let Err(e) = connection.await {
@@ -94,7 +115,7 @@ impl Server {
     fn connection(
         self: &Arc<Self>,
         http: &auto::Builder<TokioExecutor>,
-        stream: TcpStream,
+        socket: Socket,
         peer: SocketAddr,
         header_timeout: Duration,
     ) -> impl hyper_util::server::graceful::GracefulConnection<Error = Box<dyn std::error::Error + Send + Sync>>
@@ -102,7 +123,7 @@ impl Server {
     + 'static {
         let phase = Arc::new(Phase::default());
         let io = TokioIo::new(HeaderTimeout {
-            stream,
+            socket,
             phase: phase.clone(),
             limit: header_timeout,
             timer: Box::pin(tokio::time::sleep(header_timeout)),
@@ -150,9 +171,17 @@ impl Phase {
     }
 }
 
+/// An accepted connection, with its place among server.max_connections:
+/// it is given back when the connection is dropped, also after a WebSocket
+/// upgrade took the connection over.
+struct Socket {
+    stream: TcpStream,
+    _slot: Option<OwnedSemaphorePermit>,
+}
+
 /// Fails reads once a client takes too long to send a request header.
 struct HeaderTimeout {
-    stream: TcpStream,
+    socket: Socket,
     phase: Arc<Phase>,
     limit: Duration,
     timer: Pin<Box<Sleep>>,
@@ -161,7 +190,7 @@ struct HeaderTimeout {
 impl AsyncRead for HeaderTimeout {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
-        let read = Pin::new(&mut self.stream).poll_read(cx, buf);
+        let read = Pin::new(&mut self.socket.stream).poll_read(cx, buf);
         match self.phase.get() {
             Phase::HEADER if read.is_pending() => {
                 ready!(self.timer.as_mut().poll(cx));
@@ -180,22 +209,22 @@ impl AsyncRead for HeaderTimeout {
 
 impl AsyncWrite for HeaderTimeout {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        Pin::new(&mut self.socket.stream).poll_write(cx, buf)
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+        Pin::new(&mut self.socket.stream).poll_write_vectored(cx, bufs)
     }
     fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
+        self.socket.stream.is_write_vectored()
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        Pin::new(&mut self.socket.stream).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        Pin::new(&mut self.socket.stream).poll_shutdown(cx)
     }
 }

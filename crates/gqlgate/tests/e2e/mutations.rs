@@ -426,9 +426,14 @@ async fn test_structured_db_errors() {
     let q = r#"mutation { insert_comments_one(object: {post_id: 1, body: "x"}) { id } }"#;
     want_code(&null_env.gql(&token, q, json!({})).await, "not_null_violation");
 
-    // server.debug passes the database's own message through, with the code.
+    // server.debug only logs; server.expose_db_errors passes the database's
+    // own message through, with the code.
     let Some(dbg) = Env::new(Setup::default().debug()).await else { return };
     let r = dbg.gql(&dbg.token("admin", 4), DUPLICATE_USER, json!({})).await;
+    want_code(&r, "constraint_violation");
+    assert!(!r.raw.contains("Duplicate entry"), "debug exposes the database message: {}", r.raw);
+    let Some(exposed) = Env::new(Setup::default().config(|c| c.server.expose_db_errors = true)).await else { return };
+    let r = exposed.gql(&exposed.token("admin", 4), DUPLICATE_USER, json!({})).await;
     want_code(&r, "constraint_violation");
     r.must_fail("Duplicate entry");
 }
@@ -474,7 +479,7 @@ async fn test_a_failed_request_tells_about_earlier_commits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_response_row_limit() {
-    let Some(env) = Env::new(Setup::default().config(|c| c.server.max_response_rows = 3)).await else { return };
+    let Some(env) = Env::new(Setup::default().config(|c| c.server.max_response_rows = Some(3))).await else { return };
     let admin = env.token("admin", 4);
 
     env.must_gql(&admin, "{ posts_connection(first: 3) { nodes { id } } }", json!({})).await;
@@ -511,7 +516,9 @@ async fn test_response_row_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_response_byte_limit() {
-    let Some(env) = Env::new(Setup::default().config(|c| c.server.max_response_bytes = 200)).await else { return };
+    let Some(env) = Env::new(Setup::default().config(|c| c.server.max_response_bytes = Some(200))).await else {
+        return;
+    };
     let admin = env.token("admin", 4);
     env.must_gql(&admin, "{ posts_by_pk(id: 1) { id } }", json!({})).await;
     let big = "{ posts_connection(first: 10) { nodes { id title body } } }";

@@ -15,6 +15,14 @@
 //!
 //! Put the returned token in the Authorization header (Bearer <token>) for
 //! subsequent requests. Delete this file if your users sign in elsewhere.
+//!
+//! signin answers an unknown username and a wrong password alike, in the same
+//! time, so it does not tell which usernames exist, and it locks a username
+//! for a while after repeated failures to slow down password guessing.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use gqlgate::prelude::*;
 use tokio::task::spawn_blocking;
@@ -22,7 +30,29 @@ use tokio::task::spawn_blocking;
 /// Each step doubles the time a hash takes (10 = about 50 ms).
 const BCRYPT_COST: u32 = 10;
 
+/// The one answer for an unknown username and for a wrong password.
+const INVALID: &str = "invalid username or password";
+
+/// The `extensions.code` of each refusal, so clients need not match texts.
+const CODE_INVALID_CREDENTIALS: &str = "invalid_credentials";
+const CODE_TOO_MANY_ATTEMPTS: &str = "too_many_attempts";
+const CODE_ACCOUNT_DISABLED: &str = "account_disabled";
+
+/// What the password of an unknown username is checked against: skipping
+/// bcrypt would answer faster than for an existing account. Hashed once, at
+/// registration, with the cost of real hashes.
+static DUMMY_HASH: LazyLock<String> =
+    LazyLock::new(|| bcrypt::hash("no account has this password", BCRYPT_COST).expect("bcrypt hash"));
+
+/// After this many failed sign-ins within [`FAILURE_WINDOW`] a username is
+/// refused until the window has passed.
+const MAX_FAILURES: u32 = 5;
+const FAILURE_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+static THROTTLE: LazyLock<Throttle> = LazyLock::new(Throttle::default);
+
 pub fn register(r: &mut Registry) {
+    LazyLock::force(&DUMMY_HASH);
     let string = || TypeRef::named("String");
     let required = || InputValueDef::new(string().non_null());
 
@@ -107,24 +137,115 @@ async fn signup(ctx: ExecContext, args: Arc<Map>) -> FieldResult {
 }
 
 async fn signin(ctx: ExecContext, args: Arc<Map>) -> FieldResult {
+    let username = text(&args, "username");
+    if THROTTLE.locked(username, Instant::now()) {
+        return Err(FieldError::coded(CODE_TOO_MANY_ATTEMPTS, "too many attempts, try again later"));
+    }
     let gate = Gate::from_context(&ctx).ok_or("gateway unavailable")?;
     let found = gate
         .db()
-        .query("SELECT id, password, is_active FROM users WHERE username = ?", &[text(&args, "username").into()])
+        .query("SELECT id, password, is_active FROM users WHERE username = ?", &[username.into()])
         .await
-        .map_err(|e| e.to_string())?;
-    // Same message whether the user is missing or the password is wrong, so
-    // we don't reveal which usernames exist.
-    let Some([id, hash, active]) = found.rows.first().map(Vec::as_slice) else {
-        return Err("invalid username or password".into());
+        // The database's message is not for anonymous callers.
+        .map_err(|_| "could not sign in, try again later")?;
+    let account = match found.rows.first().map(Vec::as_slice) {
+        Some([id, hash, active]) => Some((id.clone(), hash.as_str().unwrap_or_default().to_owned(), active.as_i64())),
+        _ => None,
     };
-    if active.as_i64() == Some(0) {
-        return Err("account is disabled".into());
+    // The password is checked first, against the dummy hash for an unknown
+    // username, so that every failure looks and takes the same.
+    let hash = account.as_ref().map_or_else(|| DUMMY_HASH.clone(), |(_, hash, _)| hash.clone());
+    let password = text(&args, "password").to_owned();
+    let matches = spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false));
+    let matches = matches.await.map_err(|e| e.to_string())?;
+    let Some((id, _, active)) = account.filter(|_| matches) else {
+        THROTTLE.failed(username, Instant::now());
+        return Err(FieldError::coded(CODE_INVALID_CREDENTIALS, INVALID));
+    };
+    THROTTLE.succeeded(username);
+    // Only who knows the password learns that the account is disabled.
+    if active.unwrap_or(0) == 0 {
+        return Err(FieldError::coded(CODE_ACCOUNT_DISABLED, "account is disabled"));
     }
-    let (password, hash) = (text(&args, "password").to_owned(), hash.as_str().unwrap_or_default().to_owned());
-    let valid = spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false));
-    if !valid.await.map_err(|e| e.to_string())? {
-        return Err("invalid username or password".into());
+    token(&gate, id)
+}
+
+/// Failed sign-ins per username, in this process's memory. It slows down
+/// guessing the password of one account; spreading guesses over many
+/// accounts or many gateways needs a rate limit per client address in front
+/// of the gateway.
+#[derive(Default)]
+struct Throttle {
+    /// Lower-cased username => failures and when the first of them was.
+    failures: Mutex<HashMap<String, (u32, Instant)>>,
+}
+
+/// Bounds the memory guessing at many usernames can take: past it, expired
+/// entries are dropped.
+const MAX_TRACKED: usize = 10_000;
+
+impl Throttle {
+    /// Usernames compare without case, like the default collation of the
+    /// users table, so "Alice" and "alice" share their failures.
+    fn key(username: &str) -> String {
+        username.to_lowercase()
     }
-    token(&gate, id.clone())
+
+    fn locked(&self, username: &str, now: Instant) -> bool {
+        let failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        failures
+            .get(&Self::key(username))
+            .is_some_and(|(n, since)| *n >= MAX_FAILURES && now.duration_since(*since) < FAILURE_WINDOW)
+    }
+
+    fn failed(&self, username: &str, now: Instant) {
+        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        if failures.len() >= MAX_TRACKED {
+            failures.retain(|_, (_, since)| now.duration_since(*since) < FAILURE_WINDOW);
+        }
+        let entry = failures.entry(Self::key(username)).or_insert((0, now));
+        if now.duration_since(entry.1) >= FAILURE_WINDOW {
+            *entry = (0, now);
+        }
+        entry.0 += 1;
+    }
+
+    fn succeeded(&self, username: &str) {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner).remove(&Self::key(username));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_failures_lock_a_username_for_a_while() {
+        let (throttle, start) = (Throttle::default(), Instant::now());
+        for _ in 0..MAX_FAILURES - 1 {
+            throttle.failed("alice", start);
+        }
+        assert!(!throttle.locked("alice", start));
+        throttle.failed("Alice", start);
+        assert!(throttle.locked("alice", start + FAILURE_WINDOW - Duration::from_secs(1)));
+        assert!(!throttle.locked("bob", start), "other usernames are not affected");
+        // The lock ends with the window, and a new window starts afresh.
+        let later = start + FAILURE_WINDOW;
+        assert!(!throttle.locked("alice", later));
+        throttle.failed("alice", later);
+        assert!(!throttle.locked("alice", later));
+        // A correct password clears the count.
+        for _ in 0..MAX_FAILURES - 2 {
+            throttle.failed("alice", later);
+        }
+        throttle.succeeded("ALICE");
+        throttle.failed("alice", later);
+        assert!(!throttle.locked("alice", later));
+    }
+
+    #[test]
+    fn the_dummy_hash_never_matches() {
+        assert!(!bcrypt::verify("", &DUMMY_HASH).unwrap());
+        assert!(!bcrypt::verify("password123", &DUMMY_HASH).unwrap());
+    }
 }

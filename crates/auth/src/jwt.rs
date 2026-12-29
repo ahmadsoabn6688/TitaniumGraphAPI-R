@@ -39,6 +39,8 @@ pub(crate) struct TokenVerifier {
     algorithm: String,
     key: Key,
     leeway: i64,
+    /// The longest a token may still be valid for; 0 = no cap.
+    max_lifetime: i64,
     issuer: String,
     audience: String,
 }
@@ -49,6 +51,7 @@ impl TokenVerifier {
             algorithm: cfg.algorithm.clone(),
             key: Key::load(cfg)?,
             leeway: cfg.leeway_seconds.max(0),
+            max_lifetime: cfg.max_token_lifetime_seconds.max(0),
             issuer: cfg.issuer.clone(),
             audience: cfg.audience.clone(),
         })
@@ -89,18 +92,34 @@ impl TokenVerifier {
     }
 
     /// Checks the registered claims and reports everything wrong with them.
-    /// `iat` is informational and not looked at.
+    /// `iat` is optional; one in the future (beyond the leeway) was not
+    /// issued by a sane clock.
     fn validate(&self, claims: &Map, now: i64) -> Result<(), TokenError> {
         let mut problems: Vec<String> = Vec::new();
         let mut expired = false;
         match numeric_date(claims, "exp") {
-            Ok(Some(exp)) if representable(exp) && now < exp.saturating_add(self.leeway) => {}
+            Ok(Some(exp)) if representable(exp) && now < exp.saturating_add(self.leeway) => {
+                // The issuer's clock may run ahead by the leeway.
+                if self.max_lifetime > 0 && exp.saturating_sub(now) > self.max_lifetime.saturating_add(self.leeway) {
+                    problems.push(format!(
+                        "token expires too late (more than jwt.max_token_lifetime_seconds = {} from now)",
+                        self.max_lifetime
+                    ));
+                }
+            }
             Ok(Some(_)) => {
                 expired = true;
                 problems.push("token is expired".to_owned());
             }
             // Tokens without an expiry never age out; refuse them.
             Ok(None) => problems.push(required("exp")),
+            Err(e) => problems.push(e),
+        }
+        match numeric_date(claims, "iat") {
+            Ok(Some(iat)) if !representable(iat) || now < iat.saturating_sub(self.leeway) => {
+                problems.push("token used before issued".to_owned());
+            }
+            Ok(_) => {}
             Err(e) => problems.push(e),
         }
         match numeric_date(claims, "nbf") {
@@ -254,9 +273,13 @@ fn decode_segment(segment: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// How long a token signed without an `exp` is valid, unless
+/// `jwt.max_token_lifetime_seconds` is shorter.
+const SIGNED_LIFETIME: i64 = 24 * 60 * 60;
+
 /// Signs a JWT with the config's HS* secret. Fills in `iat` and `exp` (24
-/// hours) when the claims lack them, and sets `iss` and `aud` when they are
-/// configured.
+/// hours, or jwt.max_token_lifetime_seconds if that is shorter) when the
+/// claims lack them, and sets `iss` and `aud` when they are configured.
 pub fn sign_token(cfg: &Jwt, mut claims: Map) -> Result<String, String> {
     let Some(algorithm) = hmac_algorithm(&cfg.algorithm) else {
         return Err(format!(
@@ -266,7 +289,11 @@ pub fn sign_token(cfg: &Jwt, mut claims: Map) -> Result<String, String> {
     };
     let now = unix_now();
     claims.entry("iat".into()).or_insert(Value::Int(now));
-    claims.entry("exp".into()).or_insert(Value::Int(now.saturating_add(24 * 60 * 60)));
+    let lifetime = match cfg.max_token_lifetime_seconds {
+        max if max > 0 => max.min(SIGNED_LIFETIME),
+        _ => SIGNED_LIFETIME,
+    };
+    claims.entry("exp".into()).or_insert(Value::Int(now.saturating_add(lifetime)));
     if !cfg.issuer.is_empty() {
         claims.insert("iss".into(), cfg.issuer.as_str().into());
     }

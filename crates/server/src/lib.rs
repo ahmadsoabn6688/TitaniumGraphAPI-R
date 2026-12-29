@@ -8,9 +8,9 @@
 #![forbid(unsafe_code)]
 
 mod auth;
-mod depth;
 mod http;
 mod introspection;
+mod limits;
 mod mux;
 mod request;
 mod respond;
@@ -29,6 +29,7 @@ use gqlgate_config::Config;
 use gqlgate_graphql::Schema;
 use gqlgate_graphql::exec::{DocumentCache, ExecContextBuilder};
 use gqlgate_schema::Built;
+use tokio::sync::Semaphore;
 
 pub use http::PeerAddr;
 
@@ -59,6 +60,9 @@ pub struct RoleSchema {
     pub documents: DocumentCache,
     /// Encoded introspection responses of this schema.
     pub(crate) introspection: introspection::ResponseCache,
+    /// Whether the role may select `__schema` and `__type`
+    /// (server.introspection, roles.<name>.introspection).
+    pub introspectable: bool,
     /// Subscription root field to its polling interval.
     pub poll_intervals: BTreeMap<Arc<str>, Duration>,
 }
@@ -68,11 +72,15 @@ impl State {
         let mut intervals = built.poll_intervals;
         let roles = built.schemas.into_iter().map(|(role, schema)| {
             let poll_intervals = intervals.remove(&role).unwrap_or_default();
+            let introspectable = cfg.introspection(&role);
             let documents = DocumentCache::new(CACHED_DOCUMENTS, CACHED_DOCUMENT_BYTES);
+            // "Did you mean" would show the names introspection hides.
+            let documents = if introspectable { documents } else { documents.without_suggestions() };
             let introspection = Default::default();
-            (role, RoleSchema { schema, documents, introspection, poll_intervals })
+            (role, RoleSchema { schema, documents, introspection, introspectable, poll_intervals })
         });
-        Self { cfg, roles: roles.collect(), verifier }
+        let roles = roles.collect();
+        Self { cfg, roles, verifier }
     }
 }
 
@@ -90,12 +98,17 @@ pub struct Server {
     mux: mux::Mux,
     cors: Option<http::Cors>,
     hub: Arc<ws::Hub>,
+    requests: http::InFlight,
+    /// One permit per open connection (server.max_connections); `None` =
+    /// no limit.
+    connections: Option<Arc<Semaphore>>,
 }
 
 impl Server {
-    /// Routing (path, CORS) is fixed from `static_cfg`; the config, schemas
-    /// and verifier used per request come from `current()`, so a reload that
-    /// swaps the state takes effect on the next request.
+    /// Routing (path, CORS) and server.max_connections are fixed from
+    /// `static_cfg`; the config, schemas and verifier used per request come
+    /// from `current()`, so a reload that swaps the state takes effect on the
+    /// next request.
     pub fn new(static_cfg: &Config, current: CurrentState, ext: ContextExt) -> Arc<Self> {
         Self::with_timings(static_cfg, current, ext, ws::Timings::default())
     }
@@ -108,6 +121,8 @@ impl Server {
             hub: ws::Hub::new(&s.cors, current.clone(), timings),
             current,
             ext,
+            requests: Default::default(),
+            connections: usize::try_from(s.max_connections).ok().map(|n| Arc::new(Semaphore::new(n))),
         })
     }
 

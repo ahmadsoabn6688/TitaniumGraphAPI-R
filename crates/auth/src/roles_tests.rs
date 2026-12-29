@@ -32,7 +32,7 @@ fn role_lists() {
 
 #[test]
 fn user_ids() {
-    let id = |json: &str| user_id(&claims(json), "sub");
+    let id = |json: &str| user_id(&claims(json), "sub", false);
     for (json, value, text) in [
         (r#"{"sub":"u-1"}"#, Value::str("u-1"), "u-1"),
         (r#"{"sub":"007"}"#, Value::str("007"), "007"),
@@ -65,7 +65,47 @@ fn user_ids() {
     ] {
         assert_eq!(id(json).unwrap_err(), want, "{json}");
     }
-    assert_eq!(user_id(&claims(r#"{"a":{"b":3}}"#), "a.b").unwrap().text, "3");
+    assert_eq!(user_id(&claims(r#"{"a":{"b":3}}"#), "a.b", false).unwrap().text, "3");
+}
+
+/// Against an integer id column only integers are user ids: the database
+/// would turn "1 OR 1=1" or "12-abc" into user 1 or 12.
+#[test]
+fn integer_user_ids() {
+    let id = |json: &str| user_id(&claims(json), "sub", true);
+    for (json, value) in [
+        (r#"{"sub":7}"#, Value::Int(7)),
+        (r#"{"sub":"7"}"#, Value::Int(7)),
+        (r#"{"sub":"-7"}"#, Value::Int(-7)),
+        (r#"{"sub":"007"}"#, Value::Int(7)),
+        (r#"{"sub":7.0}"#, Value::Int(7)),
+        (r#"{"sub":"18446744073709551615"}"#, Value::UInt(u64::MAX)),
+        (r#"{"sub":18446744073709551615}"#, Value::UInt(u64::MAX)),
+    ] {
+        assert_eq!(id(json).unwrap().value, value, "{json}");
+    }
+    // A string and a number of the same value are the same user.
+    assert_eq!(id(r#"{"sub":"7"}"#).unwrap().cache_key, id(r#"{"sub":7}"#).unwrap().cache_key);
+    let not_an_integer = "token claim \"sub\" must be an integer user id";
+    for json in [
+        r#"{"sub":"1 OR 1=1"}"#,
+        r#"{"sub":"12-abc"}"#,
+        r#"{"sub":" 7"}"#,
+        r#"{"sub":"+7"}"#,
+        r#"{"sub":"7.0"}"#,
+        r#"{"sub":"0x1f"}"#,
+        r#"{"sub":""}"#,
+        r#"{"sub":"-"}"#,
+        r#"{"sub":"99999999999999999999"}"#,
+        r#"{"sub":1.5}"#,
+        r#"{"sub":1e20}"#,
+        r#"{"sub":null}"#,
+        r#"{"sub":true}"#,
+        r#"{"sub":[1]}"#,
+    ] {
+        assert_eq!(id(json).unwrap_err(), not_an_integer, "{json}");
+    }
+    assert_eq!(id("{}").unwrap_err(), "token has no \"sub\" claim to look the role up with");
 }
 
 /// Runs `test` with a database of its own, which is dropped in any case.
@@ -113,7 +153,9 @@ async fn create_users(db: &Db, schema: &str) {
 async fn roles_from_the_identity_table() {
     with_db(|db, schema| async move {
         create_users(&db, &schema).await;
-        let resolver = DbRoleResolver::new(db.clone(), &lookup(&schema));
+        // The id column is a BIGINT.
+        let resolver = DbRoleResolver::new(db.clone(), &lookup(&schema), true);
+        let not_an_integer = "token claim \"sub\" must be an integer user id";
         for (json, want) in [
             (r#"{"sub":1}"#, Ok("author")),
             (r#"{"sub":"1"}"#, Ok("author")),
@@ -122,15 +164,65 @@ async fn roles_from_the_identity_table() {
             (r#"{"sub":2}"#, Err("identity \"2\" has no role assigned")),
             (r#"{"sub":3}"#, Err("identity \"3\" has no role assigned")),
             (r#"{"sub":4}"#, Err("no identity found for token sub \"4\"")),
-            (r#"{"sub":"x' OR 1=1"}"#, Err("no identity found for token sub \"x' OR 1=1\"")),
+            (r#"{"sub":"x' OR 1=1"}"#, Err(not_an_integer)),
+            (r#"{"sub":"1 OR 1=1"}"#, Err(not_an_integer)),
+            (r#"{"sub":"1abc"}"#, Err(not_an_integer)),
             ("{}", Err("token has no \"sub\" claim to look the role up with")),
         ] {
-            let got = resolver.resolve(&claims(json)).await;
+            let c = claims(json);
+            let got = resolver.resolve(&c).await;
             assert_eq!(got.as_deref().map_err(String::as_str), want, "{json}");
+            // The verifier asks first, to answer such a token with 401.
+            let checked = resolver.check_subject(&c).map_err(|e| e == not_an_integer);
+            assert_eq!(checked, if want == Err(not_an_integer) { Err(true) } else { Ok(()) }, "{json}");
         }
+        // A text id column takes any string as it is.
+        let text = DbRoleResolver::new(db.clone(), &lookup(&schema), false);
+        let quoted = claims(r#"{"sub":"x' OR 1=1"}"#);
+        assert_eq!(text.check_subject(&quoted), Ok(()));
+        assert_eq!(text.resolve(&quoted).await.unwrap_err(), "no identity found for token sub \"x' OR 1=1\"");
+        // The database's message is logged, not returned.
         let missing = RoleLookup { role_column: "nope".into(), ..lookup(&schema) };
-        let err = DbRoleResolver::new(db, &missing).resolve(&claims(r#"{"sub":1}"#)).await.unwrap_err();
-        assert_eq!(err, "role lookup failed: Error 1054 (42S22): Unknown column 'nope' in 'field list'");
+        let err = DbRoleResolver::new(db, &missing, true).resolve(&claims(r#"{"sub":1}"#)).await.unwrap_err();
+        assert_eq!(err, "role lookup failed");
+    })
+    .await;
+}
+
+/// With role_lookup.active_column a deactivated user is refused like one
+/// that does not exist, for its role and its allowed roles alike.
+#[tokio::test]
+async fn inactive_users_are_unknown() {
+    with_db(|db, schema| async move {
+        create_users(&db, &schema).await;
+        let table = format!("{schema}.`us``ers`");
+        for sql in [
+            format!("ALTER TABLE {table} ADD COLUMN `act``ive` TINYINT(1) NULL"),
+            format!("UPDATE {table} SET `act``ive` = 1 WHERE id = 1"),
+            format!("UPDATE {table} SET `act``ive` = 0 WHERE id = 9007199254740993"),
+        ] {
+            db.exec(&sql, &[]).await.unwrap();
+        }
+        let cfg = RoleLookup {
+            active_column: "act`ive".into(),
+            allowed_roles_column: "roles".into(),
+            cache_seconds: 600,
+            ..lookup(&schema)
+        };
+        let resolver = DbRoleResolver::new(db.clone(), &cfg, true);
+        let allowed = DbAllowedRoles::new(db.clone(), &cfg, true);
+        let (one, big, three) = (claims(r#"{"sub":1}"#), claims(r#"{"sub":9007199254740993}"#), claims(r#"{"sub":3}"#));
+        assert_eq!(resolver.resolve(&one).await.unwrap(), "author");
+        assert_eq!(&*allowed.allowed_roles(&one).await.unwrap(), ["editor", "admin"]);
+        // false and NULL both mean inactive.
+        assert_eq!(resolver.resolve(&big).await.unwrap_err(), "no identity found for token sub \"9007199254740993\"");
+        assert_eq!(resolver.resolve(&three).await.unwrap_err(), "no identity found for token sub \"3\"");
+        assert_eq!(allowed.allowed_roles(&three).await.unwrap_err(), "no identity found for token sub \"3\"");
+        // A deactivation shows once the cached lookup expires.
+        db.exec(&format!("UPDATE {table} SET `act``ive` = 0 WHERE id = 1"), &[]).await.unwrap();
+        assert_eq!(resolver.resolve(&one).await.unwrap(), "author");
+        let fresh = DbRoleResolver::new(db.clone(), &RoleLookup { cache_seconds: 0, ..cfg }, true);
+        assert_eq!(fresh.resolve(&one).await.unwrap_err(), "no identity found for token sub \"1\"");
     })
     .await;
 }
@@ -139,8 +231,8 @@ async fn roles_from_the_identity_table() {
 async fn roles_are_cached_on_request() {
     with_db(|db, schema| async move {
         create_users(&db, &schema).await;
-        let direct = DbRoleResolver::new(db.clone(), &lookup(&schema));
-        let cached = DbRoleResolver::new(db.clone(), &RoleLookup { cache_seconds: 600, ..lookup(&schema) });
+        let direct = DbRoleResolver::new(db.clone(), &lookup(&schema), true);
+        let cached = DbRoleResolver::new(db.clone(), &RoleLookup { cache_seconds: 600, ..lookup(&schema) }, true);
         let (one, four) = (claims(r#"{"sub":1}"#), claims(r#"{"sub":4}"#));
         for resolver in [&direct, &cached] {
             assert_eq!(resolver.resolve(&one).await.unwrap(), "author");
@@ -162,7 +254,7 @@ async fn allowed_roles_from_a_column() {
         create_users(&db, &schema).await;
         let with = |column: &str| {
             let cfg = RoleLookup { allowed_roles_column: column.into(), ..lookup(&schema) };
-            DbAllowedRoles::new(db.clone(), &cfg)
+            DbAllowedRoles::new(db.clone(), &cfg, true)
         };
         let bad = "allowed roles column is not a JSON array of role names";
         for (column, sub, want) in [
@@ -182,7 +274,7 @@ async fn allowed_roles_from_a_column() {
             }
         }
         let err = with("nope").allowed_roles(&claims(r#"{"sub":1}"#)).await.unwrap_err();
-        assert_eq!(err, "allowed roles lookup failed: Error 1054 (42S22): Unknown column 'nope' in 'field list'");
+        assert_eq!(err, "allowed roles lookup failed");
     })
     .await;
 }
@@ -201,13 +293,13 @@ async fn allowed_roles_from_a_table() {
             role_column: "name".into(),
         };
         let cfg = RoleLookup { allowed_roles_table: Some(table), cache_seconds: 600, ..lookup("elsewhere") };
-        let allowed = DbAllowedRoles::new(db.clone(), &cfg);
+        let allowed = DbAllowedRoles::new(db.clone(), &cfg, true);
         assert_eq!(&*allowed.allowed_roles(&claims(r#"{"sub":1}"#)).await.unwrap(), ["editor"]);
         // Nobody is known by this table alone: no rows, no extra roles.
         assert_eq!(allowed.allowed_roles(&claims(r#"{"sub":5}"#)).await.unwrap().len(), 0);
         db.exec(&format!("INSERT INTO {schema}.user_roles VALUES (1, 'admin')"), &[]).await.unwrap();
         assert_eq!(&*allowed.allowed_roles(&claims(r#"{"sub":1}"#)).await.unwrap(), ["editor"]);
-        let fresh = DbAllowedRoles::new(db.clone(), &RoleLookup { cache_seconds: 0, ..cfg });
+        let fresh = DbAllowedRoles::new(db.clone(), &RoleLookup { cache_seconds: 0, ..cfg }, true);
         assert_eq!(fresh.allowed_roles(&claims(r#"{"sub":1}"#)).await.unwrap().len(), 2);
     })
     .await;

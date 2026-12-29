@@ -4,15 +4,15 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gqlgate_graphql::ast::Document;
+use gqlgate_graphql::ast::{Definition, Document, OperationDefinition};
 use gqlgate_graphql::exec::write_json_str;
 use gqlgate_graphql::{ExecContext, ExecParams, GqlError, Map, Response, execute};
 use gqlgate_rbac::Identity;
 use gqlgate_schema::{CODE_INTERNAL_ERROR, CODE_RESPONSE_TOO_LARGE, CODE_TIMEOUT, ResponseTracker};
 
-use crate::depth::check_depth;
-use crate::introspection;
-use crate::{ContextExt, RoleSchema, State};
+use crate::limits::{check_document, check_operation};
+use crate::request::GraphqlRequest;
+use crate::{ContextExt, RoleSchema, State, introspection};
 
 /// Ends an error message when a mutation of the request has committed
 /// nonetheless.
@@ -20,29 +20,91 @@ const MUTATION_APPLIED_NOTE: &str = " (the mutation itself was applied; do not r
 /// The `extensions` flag on the errors of a request whose mutation committed.
 const MUTATION_APPLIED: &str = "mutation_applied";
 
+/// The `extensions.code` of a request over server.max_query_depth,
+/// max_operations, max_aliases or max_query_cost.
+pub(crate) const CODE_QUERY_TOO_COMPLEX: &str = "query_too_complex";
+/// The `extensions.code` of an introspection the caller's role may not make.
+pub(crate) const CODE_INTROSPECTION_DISABLED: &str = "introspection_disabled";
+
 /// Why a document cannot be executed.
 #[derive(Debug)]
 pub(crate) enum Rejected {
-    /// Over server.max_query_depth.
-    TooDeep(String),
+    /// Refused before it runs, for the reason with this code.
+    Refused { code: &'static str, message: String },
     /// Syntax or validation errors.
     Invalid(Vec<GqlError>),
 }
 
-/// The parsed and validated document of a query, from the role's cache when
-/// it was seen before.
-pub(crate) fn prepare(st: &State, role: &RoleSchema, query: &str) -> Result<Arc<Document>, Rejected> {
-    let max_depth = st.cfg.server.max_query_depth;
-    match role.documents.get_or_prepare(&role.schema, query) {
-        // Not worth remembering: the walk costs less than the cache lookup.
-        Ok(doc) => check_depth(&doc, max_depth).map(|()| doc).map_err(Rejected::TooDeep),
-        // Too deep is the more important thing to say about a document that
-        // is also invalid; about a syntax error there is nothing to add.
-        Err(errors) => match gqlgate_graphql::parse(query).map(|doc| check_depth(&doc, max_depth)) {
-            Ok(Err(too_deep)) => Err(Rejected::TooDeep(too_deep)),
-            _ => Err(Rejected::Invalid(errors)),
-        },
+impl Rejected {
+    fn too_complex(message: String) -> Self {
+        Self::Refused { code: CODE_QUERY_TOO_COMPLEX, message }
     }
+
+    /// As GraphQL errors.
+    pub fn into_errors(self) -> Vec<GqlError> {
+        match self {
+            Self::Refused { code, message } => vec![coded(code, message)],
+            Self::Invalid(errors) => errors,
+        }
+    }
+}
+
+/// An error with an `extensions.code`.
+fn coded(code: &str, message: impl Into<String>) -> GqlError {
+    GqlError::new(message).or_code(code)
+}
+
+/// The parsed and validated document of a request, from the role's cache
+/// when it was seen before, once it is clear that it may run: within
+/// server.max_query_depth, max_operations, max_aliases and max_query_cost,
+/// and not introspecting for a role that may not.
+pub(crate) fn prepare(st: &State, role: &RoleSchema, request: &GraphqlRequest) -> Result<Arc<Document>, Rejected> {
+    let (query, server) = (&*request.query, &st.cfg.server);
+    let doc = match role.documents.get_or_prepare(&role.schema, query) {
+        // The checks are not worth remembering: they cost less than the
+        // cache lookup.
+        Ok(doc) => doc,
+        // Too complex is the more important thing to say about a document
+        // that is also invalid; about a syntax error there is nothing to add.
+        Err(errors) => {
+            return Err(match gqlgate_graphql::parse(query).map(|doc| check_document(&doc, server)) {
+                Ok(Err(too_complex)) => Rejected::too_complex(too_complex),
+                _ => Rejected::Invalid(errors),
+            });
+        }
+    };
+    check_document(&doc, server).map_err(Rejected::too_complex)?;
+    // Refused before anything runs or is looked up for it, the cached
+    // introspection responses included.
+    if !role.introspectable && introspection::selects_schema(&doc) {
+        let message = "introspection (__schema, __type) is disabled for this role".into();
+        return Err(Rejected::Refused { code: CODE_INTROSPECTION_DISABLED, message });
+    }
+    // An operation that is not there is the executor's error to report.
+    if let Ok(op) = find_operation(&doc, &request.operation_name) {
+        check_operation(&role.schema, &doc, op, &request.variables, &st.cfg).map_err(Rejected::too_complex)?;
+    }
+    Ok(doc)
+}
+
+/// Picks the operation to run, as the executor does.
+pub(crate) fn find_operation<'d>(doc: &'d Document, name: &str) -> Result<&'d OperationDefinition, String> {
+    let mut found = None;
+    for def in &doc.definitions {
+        let Definition::Operation(op) = def else { continue };
+        if name.is_empty() {
+            if found.is_some() {
+                return Err("Must provide operation name if query contains multiple operations.".into());
+            }
+            found = Some(&**op);
+        } else if op.name.as_ref().is_some_and(|n| &*n.value == name) {
+            found = Some(&**op);
+        }
+    }
+    found.ok_or_else(|| match name {
+        "" => "Must provide an operation.".into(),
+        name => format!("Unknown operation named {}.", gqlgate_graphql::gofmt::quote(name)),
+    })
 }
 
 /// One operation, ready to run.
@@ -76,7 +138,7 @@ pub(crate) async fn run(op: Operation<'_>, ext: &ContextExt, out: &mut Vec<u8>) 
         return out.extend_from_slice(&body);
     }
     let start = out.len();
-    let tracker = Arc::new(ResponseTracker::new(u64::try_from(server.max_response_rows).unwrap_or(0)));
+    let tracker = Arc::new(ResponseTracker::new(server.response_row_limit().unwrap_or(0)));
     let context = ExecContext::builder()
         .data(op.id.clone())
         .data(tracker.clone())
@@ -100,7 +162,7 @@ pub(crate) async fn run(op: Operation<'_>, ext: &ContextExt, out: &mut Vec<u8>) 
     }
     code_unclassified(&mut response);
     log(op.st, &op.id.role, op.name, started, response.errors.len());
-    encode(&response, server.max_response_bytes, tracker.committed(), out);
+    encode(&response, server.response_byte_limit(), tracker.committed(), out);
     if let Some(key) = introspection.filter(|_| response.errors.is_empty()) {
         op.role.introspection.put(key, &out[start..]);
     }
@@ -116,7 +178,7 @@ pub(crate) fn reject(
     out: &mut Vec<u8>,
 ) {
     log(st, role, operation, started, errors.len());
-    encode(&Response::from_errors(errors), st.cfg.server.max_response_bytes, false, out);
+    encode(&Response::from_errors(errors), st.cfg.server.response_byte_limit(), false, out);
 }
 
 fn log(st: &State, role: &str, operation: &str, started: Instant, errors: usize) {
@@ -189,16 +251,15 @@ fn limit_response(response: &mut Response, committed: bool) {
 
 /// Appends the response as JSON, or a response_too_large error when it is
 /// longer than `max_bytes` (0 = unlimited).
-fn encode(response: &Response, max_bytes: i64, committed: bool, out: &mut Vec<u8>) {
+fn encode(response: &Response, max_bytes: Option<u64>, committed: bool, out: &mut Vec<u8>) {
     let start = out.len();
     response.write_json(out);
     let size = out.len() - start;
-    match usize::try_from(max_bytes) {
-        Ok(max) if max > 0 && size > max => {
-            out.truncate(start);
-            write_too_large(size, max, committed, out);
-        }
-        _ => {}
+    if let Some(max) = max_bytes.and_then(|max| usize::try_from(max).ok())
+        && size > max
+    {
+        out.truncate(start);
+        write_too_large(size, max, committed, out);
     }
 }
 
@@ -317,10 +378,10 @@ mod tests {
     #[test]
     fn encode_applies_the_byte_limit_to_the_result_alone() {
         let r = Response::from_errors(vec![]);
-        for (max, want) in [(0, true), (-1, true), (13, true), (12, false)] {
+        for (max, want) in [(None, true), (Some(13), true), (Some(12), false)] {
             let mut out = b"0123456789".to_vec();
             encode(&r, max, false, &mut out);
-            assert_eq!(out == br#"0123456789{"data":null}"#, want, "{max}");
+            assert_eq!(out == br#"0123456789{"data":null}"#, want, "{max:?}");
             assert!(out.starts_with(b"0123456789{\"data\":null"));
         }
     }

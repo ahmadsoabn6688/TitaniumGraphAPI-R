@@ -1,6 +1,7 @@
 # gqlgate example configuration: a blog-ish schema (example/seed.sql) on a
 # local TiDB.
 #
+# Pick a secret:       export GQLGATE_JWT_SECRET="$(openssl rand -base64 48)"
 # Start the gateway:   gqlgate -config example/gqlgate.yaml
 # Mint a test token:   gqlgate -config example/gqlgate.yaml -print-token 1     (the user id)
 version: 1
@@ -17,7 +18,8 @@ server:
   port: 8080
   path: /graphql
   graphiql: true        # GET /graphql serves the GraphiQL IDE (dev only!)
-  debug: true           # logs generated SQL; also exposes DB errors to clients
+  debug: true           # logs generated SQL with its arguments (dev only!)
+  expose_db_errors: true  # sends the database's error messages to clients (dev only!)
   max_query_depth: 15
   cors:
     enabled: true
@@ -37,6 +39,7 @@ jwt:
     id_claim: sub          # JWT claim holding the user id
     id_column: id
     role_column: role
+    active_column: is_active    # users with is_active = 0 are refused
     username_column: username   # set to "" to skip the startup check
     password_column: password   # set to "" to skip the startup check
     cache_seconds: 0            # >0 caches id->role lookups for that long
@@ -79,7 +82,9 @@ roles:
           allow: true
           columns: [id, name, is_active, created_at]   # no email
       posts:
-        select: true
+        select:
+          allow: true
+          filter: "published = 1 OR author_id = :jwt.sub"   # not others' drafts
         insert:
           allow: true
           columns: [title, body, published, published_on]
@@ -93,7 +98,9 @@ roles:
           allow: true
           filter: "author_id = :jwt.sub"
       comments:
-        select: true
+        select:
+          allow: true
+          filter: "post_id IN (SELECT id FROM posts WHERE published = 1 OR author_id = :jwt.sub)"
         insert:
           allow: true
           columns: [post_id, body]
@@ -116,4 +123,6 @@ roles:
           allow: true
           columns: [id, name]
       comments:
-        select: true
+        select:
+          allow: true
+          filter: "post_id IN (SELECT id FROM posts WHERE published = 1)"   # not on drafts

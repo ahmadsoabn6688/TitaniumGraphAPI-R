@@ -103,7 +103,7 @@ impl Op {
     }
 
     fn prepare(&self, st: &Arc<State>, id: &Identity) -> Result<Prepared, Vec<GqlError>> {
-        prepare(st, &id.role, &self.request.query, &self.request.operation_name)
+        prepare(st, &id.role, &self.request)
     }
 
     /// Runs a subscription again and again, sending the result whenever it

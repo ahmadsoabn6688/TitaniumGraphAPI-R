@@ -26,9 +26,10 @@ server:
   port: 8080
   path: /graphql
   graphiql: true          # dev IDE on GET /graphql; turn off in production
-  debug: true             # logs SQL, exposes DB errors; turn off in production
+  debug: true             # logs SQL with its arguments; turn off in production
+  expose_db_errors: true  # clients see the database's messages; turn off in production
   hot_reload: true        # edit this file and save; no restart needed
-  max_response_rows: 10000  # fail requests that would return more rows (0 = no limit)
+  max_response_rows: 10000  # fail requests that would return more rows (-1 = no limit)
   max_parallel_root_fields: 4  # independent query root fields run concurrently (1 = serial)
   # Live queries over WebSocket (graphql-transport-ws) on the same path; a
   # role subscribes to a table with select.subscribe: true (see roles below).
@@ -46,11 +47,16 @@ server:
 jwt:
   algorithm: HS256
   secret: ${GQLGATE_JWT_SECRET}
+  # For the local demo only: docker compose and deploy/kubernetes-demo pass the
+  # published placeholder secret, which anyone can sign tokens with. Remove
+  # this line and set your own (openssl rand -base64 48) for anything else.
+  allow_insecure_secret: true
   role_lookup:            # role comes from the users table, not the token
     table: users
     id_claim: sub
     id_column: id
     role_column: role
+    active_column: is_active  # deactivated users (is_active = 0) are refused
     username_column: username
     password_column: password
     # Roles a user may switch to per request with the X-Gqlgate-Role header
@@ -185,6 +191,7 @@ roles:
       posts:
         select:
           allow: true
+          filter: "published = 1 OR author_id = :jwt.sub"   # others' drafts stay private
           subscribe: true   # live queries: posts_connection / _by_pk / _aggregate
         insert:
           allow: true
@@ -199,7 +206,10 @@ roles:
           allow: true
           filter: "author_id = :jwt.sub"
       comments:
-        select: true
+        select:
+          allow: true
+          # comments on the posts the author can see (not on others' drafts)
+          filter: "post_id IN (SELECT id FROM posts WHERE published = 1 OR author_id = :jwt.sub)"
         insert:
           allow: true
           columns: [post_id, body]
@@ -215,7 +225,9 @@ roles:
           allow: true
           filter: "author_id = :jwt.sub"
       post_tags:
-        select: true
+        select:
+          allow: true
+          filter: "post_id IN (SELECT id FROM posts WHERE published = 1 OR author_id = :jwt.sub)"
     native_queries:
       author_activity: true
       comment_inbox:
@@ -244,9 +256,10 @@ roles:
           allow: true
           columns: [id, name]
       comments:
-        select: true
-      documents:
-        select: true
+        select:
+          allow: true
+          # comments on drafts would reveal the drafts
+          filter: "post_id IN (SELECT id FROM posts WHERE published = 1)"
       post_tags:
         select:
           allow: true

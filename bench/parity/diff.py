@@ -1,4 +1,4 @@
-"""Differential test: the same requests against the Go gateway and the Rust
+r"""Differential test: the same requests against the Go gateway and the Rust
 gateway, each on its own identical copy of the demo schema, compared response
 by response (status, CORS headers, JSON body).
 
@@ -6,6 +6,12 @@ by response (status, CORS headers, JSON body).
 
 Expected differences are listed in INTENTIONAL and reported separately.
 Exit status 1 when an unexpected difference is found.
+
+Both run the demo gqlgate.yaml with GQLGATE_JWT_SECRET set to SECRET below.
+The Go gateway refuses the keys it does not know, so give it a copy without
+them:
+
+    sed '/^ *\(expose_db_errors\|allow_insecure_secret\|active_column\):/d' gqlgate.yaml
 """
 
 import asyncio
@@ -163,6 +169,10 @@ INTENTIONAL = {
     "null_eq_variable": "a null comparison is an error in Rust; Go dropped it and matched every row",
     "null_set_variable": "Rust sets NULL; Go dropped the column and refused the empty _set",
     "null_literal_set": "Rust parses the null literal (GraphQL spec) and sets NULL; graphql-go v0.8.1 has no null literal",
+    "depth_limit": "same 400 and message; Rust adds extensions.code query_too_complex",
+    "malformed_json": "same 400 and message; Rust adds extensions.code bad_request",
+    "empty_query": "same 400 and message; Rust adds extensions.code bad_request",
+    "batch_array": "both 400; Rust says batching is not supported (bad_request) instead of naming a Go type",
 }
 
 # extensions.code values the Go version does not send (it has no code for
@@ -171,7 +181,8 @@ INTENTIONAL = {
 RUST_ONLY_CODES = {
     "parse_failed", "validation_failed", "invalid_filter", "invalid_cursor", "invalid_input", "hook_error",
     "internal_error", "bad_request", "unauthorized", "forbidden", "method_not_allowed", "payload_too_large",
-    "unsupported_media_type", "too_many_requests", "service_unavailable",
+    "unsupported_media_type", "too_many_requests", "service_unavailable", "request_timeout", "query_too_complex",
+    "introspection_disabled", "invalid_credentials", "too_many_attempts", "account_disabled",
 }
 
 

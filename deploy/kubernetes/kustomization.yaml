@@ -11,6 +11,7 @@ resources:
   - hpa.yaml
   - pdb.yaml
   # - ingress.yaml   # set your host name in it first
+  # - networkpolicy.yaml   # check the ingress namespace and TiDB port in it first
 
 labels:
   - pairs:

@@ -290,7 +290,7 @@ async fn test_returning_read_before_after_hooks() {
         .extra_yaml(
             "hooks:\n  tables:\n    hooked:\n      after_insert: [e2e_returning_after]\n      after_update: [e2e_returning_after]\n",
         )
-        .config(|c| c.server.max_response_rows = 2)
+        .config(|c| c.server.max_response_rows = Some(2))
         .roles_yaml(
             "roles:
   admin:

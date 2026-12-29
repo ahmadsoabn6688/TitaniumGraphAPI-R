@@ -3,6 +3,7 @@
 use std::fmt::Display;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
@@ -20,6 +21,31 @@ use crate::{MAX_BODY_BYTES, Server, auth, ws};
 pub(crate) type Reply = Response<Full<Bytes>>;
 
 static GRAPHIQL: &[u8] = include_bytes!("graphiql.html");
+
+/// The Content-Security-Policy of the GraphiQL page, which loads its
+/// scripts, styles and fonts from esm.sh (an import map and inline scripts
+/// and styles of its own), runs Monaco's web workers from blob: URLs or
+/// esm.sh, and talks to this server only: `fetch` to the page's origin, the
+/// WebSocket to its host (added per request, see [`graphiql_csp`]).
+const GRAPHIQL_CSP: &[&str] = &[
+    "default-src 'none'",
+    "script-src 'self' 'unsafe-inline' https://esm.sh",
+    "style-src 'self' 'unsafe-inline' https://esm.sh",
+    "font-src https://esm.sh data:",
+    "img-src 'self' data: blob:",
+    "worker-src blob: https://esm.sh",
+    "connect-src 'self' https://esm.sh",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+];
+
+/// The Content-Security-Policy of every other response: data, which no page
+/// may frame (clickjacking).
+const DEFAULT_CSP: &str = "frame-ancestors 'none'";
+
+/// `extensions.code` of requests that are not well-formed GraphQL requests.
+const CODE_BAD_REQUEST: &str = "bad_request";
 
 /// The client's address, as a request extension: a host that embeds
 /// [`Server::handle`] sets it so that anonymous WebSocket callers are counted
@@ -42,6 +68,20 @@ impl Server {
     }
 
     pub(crate) async fn handle_from<B>(self: &Arc<Self>, req: Request<B>, peer: Option<SocketAddr>) -> Reply
+    where
+        B: Body,
+        B::Error: Display,
+    {
+        let mut reply = self.answer(req, peer).await;
+        // A switch to WebSocket has no content to protect.
+        if reply.status() != StatusCode::SWITCHING_PROTOCOLS {
+            secure(reply.headers_mut(), (self.current)().cfg.server.hsts_max_age_seconds);
+        }
+        reply
+    }
+
+    /// The answer, with the CORS headers it needs.
+    async fn answer<B>(self: &Arc<Self>, req: Request<B>, peer: Option<SocketAddr>) -> Reply
     where
         B: Body,
         B::Error: Display,
@@ -84,7 +124,13 @@ impl Server {
             }
             let wants_html = first(req.headers(), header::ACCEPT).is_some_and(|v| contains(v, b"text/html"));
             if wants_html && (self.current)().cfg.server.graphiql {
-                return with_type(StatusCode::OK, "text/html; charset=utf-8", GRAPHIQL);
+                let mut reply = with_type(StatusCode::OK, "text/html; charset=utf-8", GRAPHIQL);
+                let host = req.uri().authority().map(|a| a.as_str());
+                let host = host.or_else(|| first(req.headers(), header::HOST).and_then(|h| h.to_str().ok()));
+                if let Ok(csp) = HeaderValue::from_str(&graphiql_csp(host)) {
+                    reply.headers_mut().insert(header::CONTENT_SECURITY_POLICY, csp);
+                }
+                return reply;
             }
         }
         json_error(StatusCode::METHOD_NOT_ALLOWED, "use POST for GraphQL requests")
@@ -95,6 +141,12 @@ impl Server {
         B: Body,
         B::Error: Display,
     {
+        // A browser sends a form or text/plain to any site without asking
+        // it first (no CORS preflight): only a body declared JSON is read.
+        if !is_json(req.headers()) {
+            let message = "Content-Type must be application/json";
+            return coded_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", message);
+        }
         let st = (self.current)();
         let (head, body) = req.into_parts();
 
@@ -107,15 +159,36 @@ impl Server {
             return json_error(StatusCode::FORBIDDEN, &format!("no schema for role {}", id.role));
         };
 
-        let bad = |message: &str| json_error(StatusCode::BAD_REQUEST, message);
-        let (body, truncated) = match read_body(body).await {
+        let bad = |message: &str| coded_error(StatusCode::BAD_REQUEST, CODE_BAD_REQUEST, message);
+        let read = read_body(body);
+        let read = match u64::try_from(st.cfg.server.read_timeout_seconds) {
+            Ok(seconds) => match tokio::time::timeout(Duration::from_secs(seconds), read).await {
+                Ok(read) => read,
+                // The rest of the body is never read: the connection cannot
+                // carry another request.
+                Err(_) => {
+                    let message =
+                        format!("the request body did not arrive within {seconds}s (server.read_timeout_seconds)");
+                    let mut reply = coded_error(StatusCode::REQUEST_TIMEOUT, "request_timeout", &message);
+                    close_after(head.version, &mut reply);
+                    return reply;
+                }
+            },
+            Err(_) => read.await,
+        };
+        let (body, truncated) = match read {
             Ok(b) => b,
             Err(e) => return bad(&format!("invalid request body: {e}")),
         };
-        let request = match GraphqlRequest::from_body(&body, truncated) {
+        let request = if body.iter().find(|c| !b" \t\r\n".contains(c)) == Some(&b'[') {
+            Err("batched requests are not supported: send one operation per request".to_owned())
+        } else {
+            GraphqlRequest::from_body(&body, truncated).map_err(|e| format!("invalid request body: {e}"))
+        };
+        let request = match request {
             Ok(r) => r,
             Err(e) => {
-                let mut reply = bad(&format!("invalid request body: {e}"));
+                let mut reply = bad(&e);
                 if truncated {
                     close_after(head.version, &mut reply);
                 }
@@ -127,9 +200,17 @@ impl Server {
             return bad("request has no query");
         }
 
+        // Refused at once rather than queued: a waiting request would only
+        // wait for the pooled connections the running ones hold.
+        let Some(_running) = self.requests.enter(st.cfg.server.max_concurrent_requests) else {
+            let message = "too many requests at once (server.max_concurrent_requests); retry shortly";
+            let mut reply = coded_error(StatusCode::SERVICE_UNAVAILABLE, "too_many_requests", message);
+            reply.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return reply;
+        };
         let started = Instant::now();
         let mut out = Vec::with_capacity(1024);
-        match respond::prepare(&st, role, &request.query) {
+        match respond::prepare(&st, role, &request) {
             Ok(document) => {
                 let op = Operation {
                     st: &st,
@@ -141,7 +222,7 @@ impl Server {
                 };
                 respond::run(op, &self.ext, &mut out).await;
             }
-            Err(Rejected::TooDeep(e)) => return bad(&e),
+            Err(Rejected::Refused { code, message }) => return coded_error(StatusCode::BAD_REQUEST, code, &message),
             Err(Rejected::Invalid(errors)) => {
                 respond::reject(&st, &id.role, &request.operation_name, started, errors, &mut out);
             }
@@ -198,6 +279,70 @@ where
 
 fn join(first: Bytes, rest: Vec<u8>) -> Bytes {
     if rest.is_empty() { first } else { [&first[..], &rest].concat().into() }
+}
+
+/// The GraphQL requests being worked on (server.max_concurrent_requests).
+#[derive(Default)]
+pub(crate) struct InFlight(AtomicUsize);
+
+impl InFlight {
+    /// Counts one more request, unless `max` (below 0 = no limit) are
+    /// running already.
+    fn enter(&self, max: i64) -> Option<Entered<'_>> {
+        let running = self.0.fetch_add(1, Relaxed);
+        let entered = Entered(&self.0);
+        usize::try_from(max).ok().is_none_or(|max| running < max).then_some(entered)
+    }
+}
+
+/// One request of an [`InFlight`] count, until dropped.
+pub(crate) struct Entered<'a>(&'a AtomicUsize);
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Whether the body is declared JSON: `application/json` in any case, with
+/// parameters (a charset) or without.
+fn is_json(headers: &HeaderMap) -> bool {
+    let Some(value) = first(headers, header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else { return false };
+    value.split(';').next().is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
+}
+
+/// The headers every response gets (a Content-Security-Policy already set
+/// is kept): browsers must neither guess its type, keep it, frame it nor
+/// tell other sites where it came from; with `hsts_max_age` (seconds, 0 =
+/// none) also use only HTTPS from now on.
+fn secure(headers: &mut HeaderMap, hsts_max_age: i64) {
+    for (name, value) in [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    headers.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(DEFAULT_CSP));
+    if hsts_max_age > 0
+        && let Ok(hsts) = HeaderValue::from_str(&format!("max-age={hsts_max_age}"))
+    {
+        headers.insert(header::STRICT_TRANSPORT_SECURITY, hsts);
+    }
+}
+
+/// [`GRAPHIQL_CSP`] for a page served from `host`: the WebSocket goes to
+/// the same host, over ws: or wss: (TLS may end at a proxy in front). A host
+/// that is not a plain host[:port] is left out, so that it cannot add to the
+/// policy.
+pub(crate) fn graphiql_csp(host: Option<&str>) -> String {
+    let plain = |h: &&str| !h.is_empty() && h.bytes().all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c));
+    let sockets = host.filter(plain).map(|h| format!(" ws://{h} wss://{h}")).unwrap_or_default();
+    let directives = GRAPHIQL_CSP
+        .iter()
+        .map(|d| if d.starts_with("connect-src ") { format!("{d}{sockets}") } else { (*d).to_owned() });
+    directives.collect::<Vec<_>>().join("; ")
 }
 
 /// The CORS headers. The role header (jwt.role_header, fixed at startup like
@@ -269,18 +414,31 @@ fn with_type(code: StatusCode, content_type: &'static str, body: impl Into<Bytes
 
 /// A GraphQL-shaped error body, so clients can handle these failures with
 /// the same code path as query errors.
-pub(crate) fn json_error(code: StatusCode, message: &str) -> Reply {
+pub(crate) fn json_error(status: StatusCode, message: &str) -> Reply {
+    error_body(status, message, &status_code(status))
+}
+
+/// [`json_error`] with a more specific `extensions.code` than the status's.
+pub(crate) fn coded_error(status: StatusCode, code: &str, message: &str) -> Reply {
+    error_body(status, message, code)
+}
+
+fn error_body(status: StatusCode, message: &str, code: &str) -> Reply {
     let mut out = br#"{"errors":[{"message":"#.to_vec();
     write_json_str(message, &mut out);
     out.extend_from_slice(br#","extensions":{"code":"#);
-    write_json_str(&status_code(code), &mut out);
-    out.extend_from_slice(b"}}]}\n");
-    with_type(code, "application/json", out)
+    write_json_str(code, &mut out);
+    out.extend_from_slice(
+        b"}}]}
+",
+    );
+    with_type(status, "application/json", out)
 }
 
-/// The `extensions.code` of a request refused before execution: the status's
-/// reason phrase in snake case ("bad_request", "unauthorized", "forbidden").
-/// A WebSocket operation refused for the same reason gets the same code.
+/// The `extensions.code` of a request refused before execution, when nothing
+/// more specific applies: the status's reason phrase in snake case
+/// ("bad_request", "unauthorized", "forbidden"). A WebSocket operation
+/// refused for the same reason gets the same code.
 pub(crate) fn status_code(status: StatusCode) -> String {
     let reason = status.canonical_reason().unwrap_or("error");
     reason
@@ -291,11 +449,10 @@ pub(crate) fn status_code(status: StatusCode) -> String {
         .replace(' ', "_")
 }
 
-/// What Go's `http.Error` sends.
+/// What Go's `http.Error` sends (its `X-Content-Type-Options: nosniff`
+/// every response gets).
 pub(crate) fn plain_error(code: StatusCode, message: &str) -> Reply {
-    let mut reply = with_type(code, "text/plain; charset=utf-8", format!("{message}\n"));
-    reply.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    reply
+    with_type(code, "text/plain; charset=utf-8", format!("{message}\n"))
 }
 
 fn redirect(method: &Method, mut to: String, query: Option<&str>) -> Reply {

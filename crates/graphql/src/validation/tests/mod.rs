@@ -185,7 +185,7 @@ fn rule_cases() {
     let mut failures = String::new();
     for (rule, name, custom, query, expected) in cases::CASES {
         let doc = doc(query);
-        let found = run(if *custom { &boxes } else { &harness }, &doc);
+        let found = run(if *custom { &boxes } else { &harness }, &doc, true);
         let mut found: Vec<&GqlError> = found.iter().filter(|(r, _)| r == rule).map(|(_, e)| e).collect();
         let mut wanted: Vec<GqlError> = expected
             .iter()

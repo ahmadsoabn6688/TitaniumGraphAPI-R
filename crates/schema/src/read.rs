@@ -12,7 +12,7 @@ use gqlgate_config::quote;
 use gqlgate_db::{DbError, Queryer};
 use gqlgate_graphql::gofmt::format_value;
 use gqlgate_graphql::{
-    Args, ExecContext, FieldDef, FieldError, InputValueDef, Map, ObjectDef, ResolveInfo, Resolved, Resolver, Row,
+    Args, Cost, ExecContext, FieldDef, FieldError, InputValueDef, Map, ObjectDef, ResolveInfo, Resolved, Resolver, Row,
     TypeRef, Value,
 };
 use gqlgate_rbac::{Identity, OpAccess};
@@ -509,7 +509,7 @@ pub(crate) fn by_key_field(rv: &Arc<RoleView>, ti: &Arc<TableInfo>, cols: &[Arc<
             Ok(rows.into_iter().next().into())
         })
     });
-    let mut def = FieldDef::new(ti.object_type(), resolver);
+    let mut def = FieldDef::new(ti.object_type(), resolver).costs(Cost::Read);
     def.args = ti.key_args(cols);
     def
 }
@@ -540,6 +540,7 @@ pub(crate) fn list_field(rv: &Arc<RoleView>, ti: &Arc<TableInfo>) -> FieldDef {
     });
     let tn = &ti.table.name;
     FieldDef::new(ti.object_type().non_null().list().non_null(), resolver)
+        .costs(Cost::Page("limit"))
         .describe(format!(
             "Up to `limit` rows of {tn} matching the filter, in no particular order ({tn} has no key this role can \
              page on, so there is no cursor)."
@@ -684,11 +685,13 @@ pub(crate) fn connection_field(rv: &Arc<RoleView>, ti: &Arc<TableInfo>) -> Field
             req.page(&ctx, &ti, rows, count)
         })
     });
-    let mut def = FieldDef::new(TypeRef::Named(ti.connection_name()).non_null(), resolver).describe(format!(
-        "Keyset cursor-paginated {}: read nodes + page_info; pass page_info.end_cursor as `after` for the next \
-             page.",
-        ti.table.name
-    ));
+    let mut def = FieldDef::new(TypeRef::Named(ti.connection_name()).non_null(), resolver)
+        .costs(Cost::Page("first"))
+        .describe(format!(
+            "Keyset cursor-paginated {}: read nodes + page_info; pass page_info.end_cursor as `after` for the \
+             next page.",
+            ti.table.name
+        ));
     def.args = page_input_args();
     def.arg("where", ti.where_arg())
 }

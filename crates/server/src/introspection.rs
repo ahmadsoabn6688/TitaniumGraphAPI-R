@@ -99,6 +99,32 @@ fn introspection_only(document: &Document, operation: &str) -> bool {
     op.operation == OperationType::Query && only_introspection(document, &op.selection_set, &mut HashSet::new())
 }
 
+/// Whether any selection of the document, in any operation or fragment, is
+/// `__schema` or `__type` (`__typename` reveals no more than a response
+/// does anyway).
+pub(crate) fn selects_schema(document: &Document) -> bool {
+    let mut sets: Vec<&SelectionSet> = document
+        .definitions
+        .iter()
+        .filter_map(|d| match d {
+            Definition::Operation(op) => Some(&*op.selection_set),
+            Definition::Fragment(f) => Some(&*f.selection_set),
+            Definition::TypeSystem { .. } => None,
+        })
+        .collect();
+    while let Some(set) = sets.pop() {
+        for s in &set.selections {
+            match s {
+                Selection::Field(f) if matches!(&*f.name.value, "__schema" | "__type") => return true,
+                Selection::Field(f) => sets.extend(f.selection_set.as_deref()),
+                Selection::InlineFragment(f) => sets.push(&f.selection_set),
+                Selection::FragmentSpread(_) => {}
+            }
+        }
+    }
+    false
+}
+
 fn only_introspection<'d>(document: &'d Document, set: &'d SelectionSet, seen: &mut HashSet<&'d str>) -> bool {
     set.selections.iter().all(|s| match s {
         Selection::Field(f) => matches!(&*f.name.value, "__schema" | "__type" | "__typename"),
@@ -146,6 +172,24 @@ mod tests {
             ("subscription { __typename }", ""),
         ] {
             assert!(key(query, operation).is_none(), "{query}");
+        }
+    }
+
+    #[test]
+    fn finds_schema_selections_anywhere() {
+        let selects = |q: &str| selects_schema(&gqlgate_graphql::parse(q).unwrap());
+        for q in [
+            "{ __schema { types { name } } }",
+            "{ posts { __type(name: \"x\") { name } } }",
+            "query A { __typename } query B { a { ... on T { b { __schema { queryType { name } } } } } }",
+            "{ ...F } fragment F on Query { x { __type(name: \"y\") { name } } }",
+            "fragment Unused on Query { __schema { types { name } } } { a }",
+        ] {
+            assert!(selects(q), "{q}");
+        }
+        for q in ["{ __typename a { __typename } }", "{ a { __schemas b: __types } }", "{ ...F } fragment F on Q { a }"]
+        {
+            assert!(!selects(q), "{q}");
         }
     }
 

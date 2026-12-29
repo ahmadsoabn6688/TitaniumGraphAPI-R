@@ -10,7 +10,9 @@ use gqlgate::graphql::{Map, Value};
 
 /// Signs (and adds the configured iss/aud to) a development token equivalent to what the (user-provided) signup
 /// service would issue. `subject` is the role name in role_claim mode, or the
-/// user id when jwt.role_lookup is configured. `ttl` is in nanoseconds.
+/// user id when jwt.role_lookup is configured. `ttl` is in nanoseconds; a
+/// longer one than jwt.max_token_lifetime_seconds is cut to it, since the
+/// gateway would refuse the token.
 pub fn mint(cfg: &Config, subject: &str, claims_json: &str, ttl: i64) -> Result<String, String> {
     if !cfg.jwt.algorithm.starts_with("HS") {
         return Err(format!(
@@ -39,9 +41,11 @@ fn claims(cfg: &Config, subject: &str, claims_json: &str, now: i128, ttl: i64) -
         }
         set_claim_path(&mut claims, &cfg.jwt.role_claim, subject.into());
     }
+    let max = cfg.jwt.max_token_lifetime_seconds;
+    let ttl = if max > 0 { i128::from(ttl).min(i128::from(max) * 1_000_000_000) } else { i128::from(ttl) };
     let seconds = |nanos: i128| Value::Int(nanos.div_euclid(1_000_000_000) as i64);
     claims.insert("iat".into(), seconds(now));
-    claims.insert("exp".into(), seconds(now + i128::from(ttl)));
+    claims.insert("exp".into(), seconds(now + ttl));
     Ok(claims)
 }
 
@@ -88,6 +92,9 @@ mod tests {
             ("role_lookup: {table: users}", "7", "{}", r#"{"exp":4600,"iat":1000,"sub":7}"#),
             ("role_lookup: {table: users}", "ada", "{}", r#"{"exp":4600,"iat":1000,"sub":"ada"}"#),
             ("", "author", r#"{"exp": 1}"#, r#"{"exp":4600,"iat":1000,"role":"author"}"#),
+            // The gateway would refuse a token valid for longer.
+            ("max_token_lifetime_seconds: 600", "author", "{}", r#"{"exp":1600,"iat":1000,"role":"author"}"#),
+            ("max_token_lifetime_seconds: 7200", "author", "{}", r#"{"exp":4600,"iat":1000,"role":"author"}"#),
         ] {
             assert_eq!(mint_json(jwt, subject, extra).as_deref(), Ok(want));
         }

@@ -131,7 +131,7 @@ impl RoleView {
             "the connection to the database failed while the mutation was being committed: it may or may \
                            not have been applied; check before retrying it"
                 .to_owned();
-        if self.shared.cfg.server.debug {
+        if self.shared.cfg.server.expose_db_errors {
             message = format!("{message} ({err})");
         }
         let mut ext = Map::new();

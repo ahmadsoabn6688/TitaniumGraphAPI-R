@@ -178,6 +178,65 @@ async fn test_role_lookup_allowed_roles_startup_checks() {
     }
 }
 
+/// role_lookup.active_column refuses a deactivated user exactly like one
+/// that does not exist, and an integer id column takes only integer ids: a
+/// string the database would cast to some user's id is a bad token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_role_lookup_active_users_and_integer_ids() {
+    let jwt = format!("{LOOKUP_JWT}    active_column: is_active\n");
+    let Some(env) = Env::new(Setup::default().config_template(jwt_template(&jwt))).await else { return };
+    let status = async |claims: serde_json::Value| {
+        let r = env.gql(&env.sign_claims(claims), "{ _role }", json!({})).await;
+        (r.status, r.raw)
+    };
+    let ada = env.sign_claims(json!({"sub": 1}));
+    want_string(&env.must_gql(&ada, "{ _role }", json!({})).await, "_role", "author");
+    // Alan (user 3) is inactive in the fixture.
+    for sub in [3, 99] {
+        let (code, body) = status(json!({"sub": sub})).await;
+        assert_eq!(code, 403, "user {sub}: {body}");
+        assert!(body.contains(&format!(r#"no identity found for token sub \"{sub}\""#)), "user {sub}: {body}");
+    }
+    // A deactivation applies to the next request (no cache configured).
+    env.exec("UPDATE users SET is_active = 0 WHERE id = 1", &[]).await;
+    assert_eq!(env.gql(&ada, "{ _role }", json!({})).await.status, 403);
+
+    want_string(&env.must_gql(&env.sign_claims(json!({"sub": "2"})), "{ _role }", json!({})).await, "_role", "author");
+    for sub in ["2 OR 1=1", "2-abc", "2.0", " 2", ""] {
+        let (code, body) = status(json!({"sub": sub})).await;
+        assert_eq!(code, 401, "sub {sub:?}: {body}");
+        assert!(body.contains(r#"token claim \"sub\" must be an integer user id"#), "sub {sub:?}: {body}");
+    }
+
+    // The active column must exist.
+    let mut config = env.config.clone();
+    config.jwt.role_lookup.active_column = "enabled".into();
+    want_err("missing active column", open_gate(&config, Registry::default()).await, &["enabled", "active_column"]);
+}
+
+/// jwt.max_token_lifetime_seconds refuses tokens valid for longer than that,
+/// tokens issued in the future are refused, and the gateway's own tokens fit
+/// the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_token_lifetime_and_issue_time() {
+    let Some(env) = Env::new(Setup::default().config(|c| c.jwt.max_token_lifetime_seconds = 600)).await else {
+        return;
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let q = "{ _role }";
+    want_string(&env.must_gql(&env.token("author", 1), q, json!({})).await, "_role", "author");
+    for (what, claims, want) in [
+        ("a day", json!({"role": "author", "exp": now + 86_400}), "token expires too late"),
+        ("issued later", json!({"role": "author", "exp": now + 60, "iat": now + 3600}), "token used before issued"),
+    ] {
+        let r = env.gql(&env.sign_claims(claims), q, json!({})).await;
+        assert_eq!(r.status, 401, "{what}: {}", r.raw);
+        assert!(r.raw.contains(want), "{what}: {}", r.raw);
+    }
+    let fits = json!({"role": "author", "exp": now + 590, "iat": now - 86_400});
+    want_string(&env.must_gql(&env.sign_claims(fits), q, json!({})).await, "_role", "author");
+}
+
 // --- concurrent root fields --------------------------------------------------
 
 const SLOW_TABLES: &str = "tables:\n  slow_users:\n    primary_key: [id]\n";
@@ -285,7 +344,7 @@ async fn test_concurrent_root_fields_results() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_concurrent_root_fields_limits() {
-    let Some(env) = Env::new(Setup::default().config(|c| c.server.max_response_rows = 5)).await else { return };
+    let Some(env) = Env::new(Setup::default().config(|c| c.server.max_response_rows = Some(5))).await else { return };
     let admin = env.token("admin", 4);
     let q = "{ a: posts_connection { nodes { id } } b: users_connection { nodes { id } } c: comments_connection { nodes { id } } }";
     let r = env.gql(&admin, q, json!({})).await;
@@ -716,6 +775,24 @@ async fn test_demo_config_runtime() {
     want_string(&r, "_role", "author");
     as_role(&env, &root, "author", "{ users_by_pk(id: 1) { metadata { tier } } }").await.must_fail("metadata");
     want_forbidden(&env, "ada may not act as admin", &ada, "admin").await;
+
+    // A draft, and what hangs off it, stays with its author: post 2 is
+    // ada's draft.
+    env.exec("INSERT INTO comments (post_id, user_id, body) VALUES (2, 1, 'note to self')", &[]).await;
+    env.exec("INSERT INTO post_tags (post_id, tag) VALUES (2, 'wip')", &[]).await;
+    let grace = env.sign_claims(json!({"sub": 2}));
+    let q = "{ posts_connection { nodes { post_id: id } } comments_connection { nodes { post_id } }
+        post_tags_connection { nodes { post_id } } }";
+    for (who, token, sees_draft) in [("ada", ada.as_str(), true), ("grace", &grace, false), ("anonymous", "", false)] {
+        let r = env.must_gql(token, q, json!({})).await;
+        for list in ["posts_connection", "comments_connection", "post_tags_connection"] {
+            let draft = r.list(&format!("{list}.nodes")).iter().any(|n| n["post_id"] == json!(2));
+            assert_eq!(draft, sees_draft, "{who}, {list}: {}", r.raw);
+        }
+    }
+    env.gql("", "{ documents_connection { nodes { id } } }", json!({})).await.must_fail("documents_connection");
+    // users.is_active = 0 locks alan (user 3) out.
+    assert_eq!(env.gql(&env.sign_claims(json!({"sub": 3})), "{ _role }", json!({})).await.status, 403);
 }
 
 /// Every error carries an `extensions.code`: the gateway's own, and a hook's
