@@ -195,8 +195,10 @@ You can also edit `database.*` in the YAML. For a schema other than the demo's
 you need your own `tables:`, `native_queries:` and `roles:` sections as well:
 the gateway checks every name against the real schema and refuses to start when
 a table or column does not exist. Also delete `hooks/src/auth.rs` unless you
-want its `signup` and `signin`: they are written for the demo's `users` table
-and need a role named `anonymous`. A small config to start from:
+want its `signup` and `signin` (then rebuild): they are written for the demo's
+`users` table and need a role named `anonymous`. Until then the config below
+stops at startup with `custom field "signup" allows role "anonymous", which is
+not defined under roles:`. A small config to start from:
 
 ```yaml
 database:
@@ -2274,8 +2276,13 @@ user 65532. The layers are ordered so that a changed hook recompiles only
 docker build -t gqlgate .
 docker run --rm -p 8080:8080 --add-host host.docker.internal:host-gateway \
   -v "$PWD/gqlgate.yaml:/etc/gqlgate/gqlgate.yaml:ro" \
-  -e GQLGATE_JWT_SECRET=dev-secret-change-me-0123456789abcdef gqlgate
+  -e GQLGATE_DB_HOST=host.docker.internal \
+  -e GQLGATE_JWT_SECRET="$(openssl rand -base64 48)" gqlgate
 ```
+
+The root `gqlgate.yaml` names the compose service `tidb` as its host;
+`GQLGATE_DB_HOST` points it at a TiDB on your machine instead (or give your
+TiDB's address).
 
 On a machine short of memory, limit the compile jobs with
 `--build-arg CARGO_BUILD_JOBS=2`. The config is not baked in: mount it at
