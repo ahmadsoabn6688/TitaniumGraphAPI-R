@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use serde_json::{Value, json};
 
 use crate::yaml::{Document, NodeId, NodeKind};
-use crate::{Config, FilterableColumns};
+use crate::{Config, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MAX_RESPONSE_ROWS, FilterableColumns};
 
 /// Dumps a config value as JSON, keyed by YAML names.
 pub(crate) trait Dump {
@@ -60,15 +60,54 @@ fn input(case: &Value) -> Vec<u8> {
     }
 }
 
+/// Settings the Go gateway does not have (added by the security hardening).
+const RUST_ONLY: [&[&str]; 4] = [
+    &["server", "expose_db_errors"],
+    &["jwt", "allow_insecure_secret"],
+    &["jwt", "max_token_lifetime_seconds"],
+    &["jwt", "role_lookup", "active_column"],
+];
+
+/// Recorded cases whose outcome differs on purpose: -1 is how a response
+/// limit says unlimited here, now that the default is a cap.
+const HARDENED_CASES: [&str; 2] = ["response rows", "response bytes"];
+
+/// A decoded config as the Go gateway would have recorded it: without the
+/// settings it lacks, and with its default response limits (0, unlimited)
+/// where this gateway applies a cap.
+fn as_go(mut got: Value, want: &Value) -> Value {
+    for path in RUST_ONLY {
+        let (key, parents) = path.split_last().unwrap();
+        let parent = parents.iter().try_fold(&mut got, |v, p| v.get_mut(*p));
+        if let Some(map) = parent.and_then(Value::as_object_mut) {
+            map.remove(*key);
+        }
+    }
+    for (key, default) in
+        [("max_response_rows", DEFAULT_MAX_RESPONSE_ROWS), ("max_response_bytes", DEFAULT_MAX_RESPONSE_BYTES)]
+    {
+        if let Some(limit) = got.get_mut("server").and_then(|s| s.get_mut(key))
+            && *limit == json!(default)
+            && want["server"][key] == json!(0)
+        {
+            *limit = json!(0);
+        }
+    }
+    got
+}
+
 /// Compares one recorded case; the recording may list several error texts
 /// where Go reports whichever problem its map iteration finds first.
 fn check(case: &Value) -> Result<(), String> {
+    if str_of(case, "name").is_some_and(|name| HARDENED_CASES.contains(&name)) {
+        return Ok(());
+    }
     let env = |name: &str| case.get("env")?.get(name)?.as_str().map(OsString::from);
     let got = Config::parse_with_env(&input(case), &env);
     let errors: Vec<&str> = case["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     match got {
         Ok(cfg) if !errors.is_empty() => Err(format!("accepted, want {errors:#?}\n{cfg:?}")),
-        Ok(cfg) if cfg.dump() != case["value"] => {
+        Ok(cfg) if as_go(cfg.dump(), &case["value"]) != case["value"] => {
             Err(format!("values differ\n got {}\nwant {}", cfg.dump(), case["value"]))
         }
         Ok(_) => Ok(()),

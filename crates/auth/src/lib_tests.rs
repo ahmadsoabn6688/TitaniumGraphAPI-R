@@ -155,6 +155,13 @@ impl RoleResolver for Fixed {
             _ => Ok("author".to_owned()),
         }
     }
+
+    fn check_subject(&self, claims: &Map) -> Result<(), String> {
+        match claims.get("sub").and_then(Value::as_str) {
+            Some("1 OR 1=1") => Err("token claim \"sub\" must be an integer user id".to_owned()),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[async_trait]
@@ -185,6 +192,11 @@ async fn role_header_with_resolver() {
     let broken = bearer(r#"{"broken":1}"#);
     assert_eq!(identify(&v, &broken, "author").await, role("author"));
     assert_eq!(identify(&v, &broken, "editor").await, denied("allowed roles lookup failed: boom"));
+    // A subject the resolver cannot take is a bad token, whatever role is asked for.
+    let bad_subject = Err((401, "invalid token: token claim \"sub\" must be an integer user id".to_owned()));
+    for header in ["", "editor"] {
+        assert_eq!(identify(&v, &bearer(r#"{"sub":"1 OR 1=1"}"#), header).await, bad_subject, "{header}");
+    }
 }
 
 #[tokio::test]
@@ -245,7 +257,7 @@ async fn deadline_and_expiry() {
     let err = v.identify(Some("Bearer x"), None).await.unwrap_err();
     assert!(!err.expired);
     // The leeway counts from the second the token expires.
-    let expiring = bearer(r#"{"role":"author","exp":1700000000}"#);
+    let expiring = bearer(r#"{"role":"author","exp":1700000000,"iat":1699999000}"#);
     assert!(v.identify_at(Some(&expiring), None, 1_700_000_029).await.is_ok());
     assert!(v.identify_at(Some(&expiring), None, 1_700_000_030).await.is_err());
 }

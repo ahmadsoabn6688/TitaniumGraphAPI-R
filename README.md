@@ -105,7 +105,7 @@ supergraph of data connectors. It covers a useful subset of what Hasura DDN
 - **Safe by construction.** Claim values and client inputs are always bound as
   SQL parameters, identifiers come from `information_schema` and are quoted,
   one JWT algorithm is accepted, depth, body, rows and bytes are limited, and
-  database errors are masked unless `server.debug` is on.
+  database errors are masked unless `server.expose_db_errors` is on.
 
 ## Quickstart
 
@@ -214,7 +214,7 @@ Without `role_lookup`, `-print-token` takes the role instead of a user id:
 With Rust 1.90 or later and a C compiler (for the cryptography library):
 
 ```sh
-export GQLGATE_JWT_SECRET=dev-secret-change-me-0123456789abcdef
+export GQLGATE_JWT_SECRET="$(openssl rand -base64 48)"
 # load the demo schema into a TiDB on 127.0.0.1:4000 (drops `appdb`)
 cargo run --release -p gqlgate-cmd --bin gqlgate-seed -- -config example/gqlgate.yaml -file example/seed.sql
 cargo run --release -p gqlgate-cmd --bin gqlgate -- -config example/gqlgate.yaml
@@ -230,7 +230,7 @@ demo schema, on `127.0.0.1:4000`.
 | `-config <path>` | the YAML config (default `gqlgate.yaml`) |
 | `-print-token <value>` | print a signed development JWT and exit (HS* only). The value is the user id when `jwt.role_lookup` is configured, otherwise the role |
 | `-claims <json>` | extra claims for `-print-token`, as a JSON object |
-| `-ttl <duration>` | lifetime of that token, such as `1h30m` (default 24 hours) |
+| `-ttl <duration>` | lifetime of that token, such as `1h30m` (default 24 hours; at most `jwt.max_token_lifetime_seconds` when that is set) |
 | `-healthcheck` | ask the gateway on this machine for `/healthz` and exit, 0 = healthy |
 
 One or two dashes work, and so does `-name=value`.
@@ -334,10 +334,11 @@ server:
   port: 8080
   path: /graphql
   graphiql: true           # GET <path> serves GraphiQL; keep off in prod
-  debug: true              # logs SQL+args, exposes DB errors; dev only
+  debug: true              # logs SQL with its arguments (user data); dev only
+  expose_db_errors: true   # clients get the database's error messages; dev only (default false)
   max_query_depth: 15      # -1 disables
-  max_response_rows: 10000 # rows one request may return (0 = unlimited, the default)
-  max_response_bytes: 0    # size cap of the JSON response (0 = unlimited)
+  max_response_rows: 10000 # rows one request may return (default 10000; -1 = unlimited)
+  max_response_bytes: 10485760  # size cap of the JSON response (default 10 MiB; -1 = unlimited)
   max_parallel_root_fields: 4  # query root fields run at once (default min(4, max_open_conns/2); 1 = serial)
   hot_reload: true         # watch this file, rebuild in place (dev only)
   reload_interval_seconds: 2
@@ -362,11 +363,13 @@ server:
 
 jwt:
   algorithm: HS256         # HS256/384/512, RS256/384/512, ES256/384/512, exactly one
-  secret: ${GQLGATE_JWT_SECRET}   # HS*: min 32 bytes
-  # public_key_file: jwt.pem      # RS*/ES*: PEM public key or certificate
+  secret: ${GQLGATE_JWT_SECRET}   # HS*: min 32 bytes, random: openssl rand -base64 48
+  # allow_insecure_secret: true   # accept a placeholder secret: local demo only (default false)
+  # public_key_file: jwt.pem      # RS*/ES*: PEM public key or certificate (RSA: 2048 bits or more)
   # issuer: my-auth-service       # optional iss check
   # audience: my-api              # optional aud check
-  leeway_seconds: 30
+  leeway_seconds: 30       # clock skew allowed for exp, nbf and iat (at most 300)
+  max_token_lifetime_seconds: 86400  # refuse tokens valid for longer from now (default 0 = no cap)
   anonymous_role: anonymous # role used when no Authorization header; omit to require auth
 
   # Role resolution, pick ONE:
@@ -377,6 +380,7 @@ jwt:
     id_claim: sub          # JWT claim (dot path) holding the user id
     id_column: id          # matched against the id claim
     role_column: role      # its value must be one of the roles below
+    active_column: is_active   # optional: users whose value is not true are refused (default "": no check)
     username_column: username  # your signup service's columns, verified to
     password_column: password  # exist at startup; set to "" to skip the check
     cache_seconds: 0       # >0 caches id->role; 0 = fresh lookup every request
@@ -548,9 +552,26 @@ Issue tokens signed with the configured algorithm/secret. With `role_lookup`
 
 Your signup service owns the identity table: it inserts `username /
 password(hash) / role` rows and issues the JWTs; gqlgate verifies at startup
-that those columns exist (the contract), reads **only** the role column at
-request time, and never touches passwords. A request whose id has no row (a
-deleted user) is rejected with 403 immediately.
+that those columns exist (the contract), reads **only** the role column (and
+the `active_column`, when set) at request time, and never touches passwords.
+A request whose id has no row (a deleted user) is rejected with 403
+immediately.
+
+- **Deactivating a user.** With `role_lookup.active_column` (for example
+  `is_active`), a user whose column is `0`, `false` or `NULL` is refused
+  exactly like a deleted one (403, `no identity found …`), on the next HTTP
+  request and on the next WebSocket re-check (`reauth_interval_seconds`
+  closes the socket with 4403). With `cache_seconds` the refusal waits for
+  the cached lookup to expire. Without an active column a deactivated user
+  keeps the access its token gives until the token expires.
+- **The user id must fit the id column.** When `id_column` is an integer
+  column (checked in the catalog at startup), the id claim must be a JSON
+  integer or a string of decimal digits (`7`, `"7"`, `"-7"`); anything else
+  (`"7 OR 1=1"`, `"7abc"`, `" 7"`) is answered 401 like a bad token, instead
+  of being handed to the database, which would cast it to user 7. The same
+  holds for the allowed-roles lookups.
+- **Lookup failures say little.** A failed identity query answers
+  `role lookup failed` (403); the database's message goes to the log.
 
 With `role_claim` mode instead, the token itself carries the role:
 
@@ -560,8 +581,24 @@ With `role_claim` mode instead, the token itself carries the role:
 
 In both modes:
 
-- `exp` is **required** (tokens without expiry are rejected). `nbf` is checked
-  when present, and `iss` / `aud` when configured.
+- `exp` is **required** (tokens without expiry are rejected). `nbf` and `iat`
+  are checked when present (an `iat` in the future, beyond
+  `leeway_seconds`, is refused), and `iss` / `aud` when configured.
+- `jwt.max_token_lifetime_seconds` (default 0, no cap) refuses tokens whose
+  `exp` lies further from now than that (plus the leeway), whatever their
+  `iat` says, so that a token minted with a far-away expiry cannot be used for
+  ever. Tokens signed by the gateway itself (`-print-token`,
+  `Gate::sign_token`) get that lifetime when it is shorter than their default
+  of 24 hours.
+- `leeway_seconds` may be at most 300.
+- An HS* `secret` must be at least 32 bytes and must not look like a
+  placeholder: one containing `change-me`, `changeme`, `replace-me` or
+  `example`, or with fewer than 10 distinct characters, stops the start with
+  a message saying how to generate one (`openssl rand -base64 48`).
+  `jwt.allow_insecure_secret: true` accepts it anyway; the demo
+  `gqlgate.yaml` sets it because docker compose passes the published
+  `dev-secret-change-me-…` value. Never set it elsewhere.
+- RS* public keys must have 2048 to 8192 bits.
 - The resolved role must be one of the configured roles, or the request is
   rejected with 403.
 - All claims are available to filters/presets as `:jwt.<path>`
@@ -1817,6 +1854,7 @@ geo, store coordinates as columns and filter with a bounding box
 nearest-neighbor query per column.
 
 ```graphql
+# in the demo, as admin (token 4)
 query { documents_nearest_by_embedding(to: "[1,2,3]", metric: COSINE, first: 5) {
   node { id title }
   distance
@@ -2037,9 +2075,10 @@ Errors follow the GraphQL spec, and carry an `extensions.code`:
 
 Messages are fixed, safe texts: the database's own message (which can quote
 the conflicting value, key names or SQL) is logged server-side and only
-returned with `server.debug: true`, which also adds `db_error_number`. The
-same mapping covers errors raised at `COMMIT` (e.g. an optimistic-transaction
-write conflict). Errors returned by hooks pass through unchanged.
+returned with `server.expose_db_errors: true`, which also adds
+`db_error_number` (`server.debug` only logs). The same mapping covers errors
+raised at `COMMIT` (e.g. an optimistic-transaction write conflict). Errors
+returned by hooks pass through unchanged.
 
 Two flags in `extensions` tell a client not to repeat a write blindly:
 
@@ -2062,8 +2101,8 @@ request:
 
 ```yaml
 server:
-  max_response_rows: 10000   # rows one request may return (0 = unlimited)
-  max_response_bytes: 8388608  # size of the encoded JSON response (0 = unlimited)
+  max_response_rows: 10000     # rows one request may return (the default; -1 = unlimited)
+  max_response_bytes: 8388608  # size of the encoded JSON response (default 10485760; -1 = unlimited)
 ```
 
 - **Rows** counts every row a request returns: connection nodes, `_by_pk` and
@@ -2081,8 +2120,10 @@ server:
 - **Bytes** replaces a larger response with a single `response_too_large`
   error (with the same message and `mutation_applied` flag when a mutation
   was nonetheless applied).
-- Both default to 0 (unlimited). They are read per request, so a hot reload
-  changes them.
+- Without the key, rows default to 10000 and bytes to 10 MiB (10485760).
+  `-1` turns a limit off; so does `0`, which is how a config said
+  "unlimited" when that was the default. They are read per request, so a hot
+  reload changes them.
 
 ## Custom hooks & fields (the `hooks/` directory)
 
@@ -2264,7 +2305,7 @@ user 65532. The layers are ordered so that a changed hook recompiles only
 docker build -t gqlgate .
 docker run --rm -p 8080:8080 --add-host host.docker.internal:host-gateway \
   -v "$PWD/gqlgate.yaml:/etc/gqlgate/gqlgate.yaml:ro" \
-  -e GQLGATE_JWT_SECRET=dev-secret-change-me-0123456789abcdef gqlgate
+  -e GQLGATE_JWT_SECRET="$(openssl rand -base64 48)" gqlgate
 ```
 
 On a machine short of memory, limit the compile jobs with
@@ -2277,10 +2318,13 @@ The gateway speaks plain HTTP (HTTP/1.1, and HTTP/2 without TLS). Terminate TLS
 in front of it. It stops on ctrl-c or SIGTERM: it stops accepting, closes
 subscriptions, and gives open requests 5 seconds.
 
-Before going to production, turn off `server.graphiql`, `server.debug` and
-`server.hot_reload`, set your own `GQLGATE_JWT_SECRET`, set
-`server.max_response_rows`, and use a database user with only the rights the
-roles need.
+Before going to production, turn off `server.graphiql`, `server.debug`,
+`server.expose_db_errors` and `server.hot_reload`, remove
+`jwt.allow_insecure_secret`, set your own `GQLGATE_JWT_SECRET`, review
+`server.max_response_rows` / `max_response_bytes`, and use a database user
+with only the rights the roles need. At startup the gateway logs one warning
+per development setting that is still on (those, CORS allowing `*`, and an
+unencrypted connection to a database that is not on the same machine).
 
 ### Kubernetes
 
@@ -2523,6 +2567,17 @@ changing its clients. These things differ on purpose.
 
 **Corrections** (behaviour that changes on purpose: the Go version was wrong)
 
+- **Security defaults.** A placeholder JWT secret stops the start (unless
+  `jwt.allow_insecure_secret`), `leeway_seconds` is at most 300, an `iat` in
+  the future is refused, RS* keys need 2048 bits, an integer identity id
+  column takes only integer user ids, and response limits default to 10000
+  rows and 10 MiB. `server.debug` no longer sends database messages to
+  clients (that is `server.expose_db_errors`), and a failed role lookup no
+  longer answers with the database's message. New, off by default:
+  `jwt.max_token_lifetime_seconds` and `jwt.role_lookup.active_column`. See
+  [JWT contract](#jwt-contract-for-your-signup-service) and
+  [Response limits](#response-limits).
+
 - **A null in a filter no longer matches every row.** The Go version dropped
   input-object fields whose variable was `null`, so `{id: {_eq: $id}}` with
   `$id = null` lost its comparison: queries returned every row, and
@@ -2593,8 +2648,8 @@ See [Null values and variables](#null-values-and-variables).
   a role resolver gets only the claims, not the request context.
 - **Tokens must be strict base64url.** A token whose last character carries
   stray bits is rejected; Go accepts it.
-- **RSA keys** above 8192 bits, and keys of 1024 to 2047 bits with RS384, are
-  not supported.
+- **RSA keys** above 8192 bits, and keys below 2048 bits (Go takes 1024 bits
+  with RS256 and RS512), are not supported.
 - **JSON**: `<`, `>` and `&` are not escaped as `\u003c` and so on in GraphQL
   responses (the decoded value is the same), and request JSON may nest at most
   512 levels.
@@ -2621,7 +2676,7 @@ inside relationship filters, where each role filter is verified at startup to
 bind only to its own table); LIKE wildcards in literal string operators are
 escaped; aggregate and relationship selections are computed correctly even when
 the client wraps them in fragments; vector search skips NULL-vector rows; DB
-errors are masked from clients unless `server.debug` is on; and identifier/name
+errors are masked from clients unless `server.expose_db_errors` is on; and identifier/name
 collisions are rejected at startup rather than silently dropping an operation.
 Native query arguments are bound per use (a `:name` is never spliced into the
 SQL), the statement must be a single `SELECT`/`WITH` and only ever runs as a
@@ -2648,3 +2703,18 @@ per-caller and gateway-wide caps (unauthenticated sockets against a separate
 pending cap), shares a bounded number of pooled connections with the other
 polls, and closes when its token expires, a periodic re-check of the token and
 role lookup fails, or a reload disables subscriptions.
+
+Authentication is hardened too: placeholder and low-variety HS* secrets stop
+the start, RSA keys need 2048 bits, `leeway_seconds` is capped at 300 and
+future `iat` values are refused, `jwt.max_token_lifetime_seconds` can cap how
+long a token stays valid, `jwt.role_lookup.active_column` locks deactivated
+users out on their next request and WebSocket re-check, an integer identity
+id column only matches integer user ids (no `"1 OR 1=1"` cast to user 1), and
+identity lookup failures do not reveal the database's message. The demo's
+`signin` hook answers an unknown user and a wrong password alike and in the
+same time, says "account is disabled" only after a correct password, and
+refuses a username for 5 minutes after 5 failures (per process; put a rate
+limit per client address in front of the gateway too). The demo
+`gqlgate.yaml` is for development: it turns on GraphiQL, `debug`,
+`expose_db_errors`, hot reload, CORS `*` and `allow_insecure_secret`, and the
+gateway warns about each of them at startup.

@@ -74,7 +74,7 @@ pub(crate) async fn run(op: Operation<'_>, ext: &ContextExt, out: &mut Vec<u8>) 
         return out.extend_from_slice(&body);
     }
     let start = out.len();
-    let tracker = Arc::new(ResponseTracker::new(u64::try_from(server.max_response_rows).unwrap_or(0)));
+    let tracker = Arc::new(ResponseTracker::new(server.response_row_limit().unwrap_or(0)));
     let context = ExecContext::builder()
         .data(op.id.clone())
         .data(tracker.clone())
@@ -94,7 +94,7 @@ pub(crate) async fn run(op: Operation<'_>, ext: &ContextExt, out: &mut Vec<u8>) 
         limit_response(&mut response, tracker.committed());
     }
     log(op.st, &op.id.role, op.name, started, response.errors.len());
-    encode(&response, server.max_response_bytes, tracker.committed(), out);
+    encode(&response, server.response_byte_limit(), tracker.committed(), out);
     if let Some(key) = introspection.filter(|_| response.errors.is_empty()) {
         op.role.introspection.put(key, &out[start..]);
     }
@@ -110,7 +110,7 @@ pub(crate) fn reject(
     out: &mut Vec<u8>,
 ) {
     log(st, role, operation, started, errors.len());
-    encode(&Response::from_errors(errors), st.cfg.server.max_response_bytes, false, out);
+    encode(&Response::from_errors(errors), st.cfg.server.response_byte_limit(), false, out);
 }
 
 fn log(st: &State, role: &str, operation: &str, started: Instant, errors: usize) {
@@ -163,16 +163,15 @@ fn limit_response(response: &mut Response, committed: bool) {
 
 /// Appends the response as JSON, or a response_too_large error when it is
 /// longer than `max_bytes` (0 = unlimited).
-fn encode(response: &Response, max_bytes: i64, committed: bool, out: &mut Vec<u8>) {
+fn encode(response: &Response, max_bytes: Option<u64>, committed: bool, out: &mut Vec<u8>) {
     let start = out.len();
     response.write_json(out);
     let size = out.len() - start;
-    match usize::try_from(max_bytes) {
-        Ok(max) if max > 0 && size > max => {
-            out.truncate(start);
-            write_too_large(size, max, committed, out);
-        }
-        _ => {}
+    if let Some(max) = max_bytes.and_then(|max| usize::try_from(max).ok())
+        && size > max
+    {
+        out.truncate(start);
+        write_too_large(size, max, committed, out);
     }
 }
 
@@ -277,10 +276,10 @@ mod tests {
     #[test]
     fn encode_applies_the_byte_limit_to_the_result_alone() {
         let r = Response::from_errors(vec![]);
-        for (max, want) in [(0, true), (-1, true), (13, true), (12, false)] {
+        for (max, want) in [(None, true), (Some(13), true), (Some(12), false)] {
             let mut out = b"0123456789".to_vec();
             encode(&r, max, false, &mut out);
-            assert_eq!(out == br#"0123456789{"data":null}"#, want, "{max}");
+            assert_eq!(out == br#"0123456789{"data":null}"#, want, "{max:?}");
             assert!(out.starts_with(b"0123456789{\"data\":null"));
         }
     }

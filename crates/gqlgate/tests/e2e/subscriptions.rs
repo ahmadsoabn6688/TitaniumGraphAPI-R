@@ -285,24 +285,32 @@ async fn test_subscription_token_expiry_closes_socket() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_subscription_role_lookup_recheck() {
-    let template = replace_once(&subs_template(""), "  role_claim: role\n", "  role_lookup:\n    table: users\n");
+    let lookup = "  role_lookup:\n    table: users\n    active_column: is_active\n";
+    let template = replace_once(&subs_template(""), "  role_claim: role\n", lookup);
     let setup = Setup::default().config_template(template).roles_yaml(SUBS_ROLES_YAML);
     let Some(env) = Env::new(setup).await else { return };
-    // The role comes from users.role. Two sockets: the role of user 2 stops
-    // existing, the one of user 1 changes to another valid role.
+    // The role comes from users.role. Three sockets: the role of user 2 stops
+    // existing, the one of user 1 changes to another valid role, and user 4
+    // is deactivated.
     let banned = env.dial_ws(auth_payload(&env.token("", 2))).await;
     banned.subscribe("feed", COUNT, json!({})).await;
     want_count(&banned, "feed", 1).await;
     let promoted = env.dial_ws(auth_payload(&env.token("", 1))).await;
     promoted.subscribe("feed", COUNT, json!({})).await;
     promoted.next("feed", WAIT).await;
+    let deactivated = env.dial_ws(auth_payload(&env.token("", 4))).await;
+    deactivated.subscribe("feed", COUNT, json!({})).await;
+    want_count(&deactivated, "feed", 4).await;
 
     env.exec("UPDATE users SET role = 'banned' WHERE id = 2", &[]).await;
     env.exec("UPDATE users SET role = 'admin' WHERE id = 1", &[]).await;
+    env.exec("UPDATE users SET is_active = 0 WHERE id = 4", &[]).await;
     let (code, reason) = banned.wait_close(WAIT).await;
     assert_eq!(code, 4403, "role no longer valid: {reason:?}");
     let (code, reason) = promoted.wait_close(WAIT).await;
     assert!(code == 4403 && reason.contains("role changed"), "role changed: close {code} {reason:?}");
+    let (code, reason) = deactivated.wait_close(WAIT).await;
+    assert!(code == 4403 && reason.contains("no identity found"), "deactivated: close {code} {reason:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

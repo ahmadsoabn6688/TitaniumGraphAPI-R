@@ -17,6 +17,7 @@ base64.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
