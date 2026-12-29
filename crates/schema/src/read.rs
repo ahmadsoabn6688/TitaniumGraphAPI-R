@@ -18,6 +18,7 @@ use gqlgate_graphql::{
 use gqlgate_rbac::{Identity, OpAccess};
 
 use crate::cursor::{cursor_key, cursor_shape, decode_cursor, encode_cursor, keyset_condition};
+use crate::errors::{internal_error, invalid_input, permission_error};
 use crate::limits::count_rows;
 use crate::loader::{KeyIndex, KeySig, RowKey};
 use crate::runtime::{Projection, RoleView, TableInfo, identity};
@@ -55,7 +56,7 @@ pub(crate) fn where_arg(args: &Map) -> Option<&Arc<Map>> {
 /// Renders an operation's row-level filter for the current identity.
 pub(crate) fn rbac_cond(oa: &OpAccess, id: &Identity) -> Result<Option<Condition>, FieldError> {
     let Some(filter) = &oa.filter else { return Ok(None) };
-    let (sql, args) = filter.sql(&id.claims)?;
+    let (sql, args) = filter.sql(&id.claims).map_err(permission_error)?;
     Ok(Some(Condition { sql, args }))
 }
 
@@ -66,18 +67,18 @@ pub(crate) fn rbac_cond(oa: &OpAccess, id: &Identity) -> Result<Option<Condition
 pub(crate) fn order_columns(ti: &TableInfo, order_by: &[Value]) -> Result<String, FieldError> {
     let mut parts = Vec::new();
     for item in order_by {
-        let Value::Map(m) = item else { return Err("order_by entries must be objects".into()) };
+        let Value::Map(m) = item else { return Err(invalid_input("order_by entries must be objects")) };
         let mut keys: Vec<(&Column, &str)> = Vec::with_capacity(m.len());
         for (field, dir) in m.iter().filter(|(_, d)| !d.is_null()) {
             // Checked again, not only through the input type: the order of
             // rows reveals a hidden column's values too.
             let readable = |c: &&Arc<Column>| ti.access.select.as_ref().is_some_and(|s| s.column_set.contains(&c.name));
             let Some(col) = ti.field_to_col.get(field).filter(readable) else {
-                return Err(format!("unknown order_by column {}", quote(field)).into());
+                return Err(invalid_input(format!("unknown order_by column {}", quote(field))));
             };
             match dir {
                 Value::Str(d) if matches!(&**d, "ASC" | "DESC") => keys.push((col, d)),
-                _ => return Err(format!("order_by.{field} must be asc or desc").into()),
+                _ => return Err(invalid_input(format!("order_by.{field} must be asc or desc"))),
             }
         }
         keys.sort_by_key(|(c, _)| c.ordinal);
@@ -141,10 +142,10 @@ pub(crate) fn key_cond<S: AsRef<str>>(ti: &TableInfo, cols: &[S], args: &Map) ->
         let field = ti.col_to_field.get(name).map_or(name, |f| &**f);
         let arg = args.get(field).filter(|v| !v.is_null());
         let (Some(col), Some(v)) = (ti.table.column(name), arg) else {
-            return Err(format!("missing key argument {}", quote(field)).into());
+            return Err(invalid_input(format!("missing key argument {}", quote(field))));
         };
         parts.push(format!("{} = ?", quote_ident(name)));
-        vals.push(bind_value(col, v)?);
+        vals.push(bind_value(col, v).map_err(invalid_input)?);
     }
     Ok(Condition::new(parts.join(" AND "), vals))
 }
@@ -184,7 +185,7 @@ impl RoleView {
         let limit = self.page_size("limit", la.limit)?;
         let offset = la.offset.unwrap_or(0);
         if offset < 0 {
-            return Err("offset must be >= 0".into());
+            return Err(invalid_input("offset must be >= 0"));
         }
         Ok((limit, offset))
     }
@@ -193,7 +194,7 @@ impl RoleView {
     pub(crate) fn page_size(&self, name: &str, requested: Option<i64>) -> Result<i64, FieldError> {
         let n = requested.unwrap_or_else(|| self.default_page_size());
         if n < 0 {
-            return Err(format!("{name} must be >= 0").into());
+            return Err(invalid_input(format!("{name} must be >= 0")));
         }
         Ok(n.min(self.max_page_size()))
     }
@@ -210,7 +211,11 @@ impl RoleView {
     /// The role's select access to a table.
     pub(crate) fn select_access<'t>(&self, ti: &'t TableInfo) -> Result<&'t OpAccess, FieldError> {
         ti.access.select.as_deref().ok_or_else(|| {
-            format!("select on {} is not permitted for role {}", quote(&ti.table.name), quote(&self.role)).into()
+            permission_error(format!(
+                "select on {} is not permitted for role {}",
+                quote(&ti.table.name),
+                quote(&self.role)
+            ))
         })
     }
 
@@ -618,16 +623,17 @@ impl PageRequest {
         count: CountFn,
     ) -> Result<Value, FieldError> {
         let first = self.first as usize;
-        // A zero-size page (first: 0) must not claim a next page with no
-        // cursor to advance with.
-        let has_next = first > 0 && rows.len() > first;
+        // Also for a zero-size page (first: 0, fetched with a limit of 1):
+        // its end_cursor is null, and `after: null` starts at the first row,
+        // which is the page that follows.
+        let has_next = rows.len() > first;
         rows.truncate(first);
         count_rows(ctx, rows.len())?;
         let end_cursor = match rows.last() {
             None => Value::Null,
             Some(last) => {
                 let key = |c: &Arc<str>| {
-                    let missing = || FieldError::new(format!("internal error: key column {c:?} was not read"));
+                    let missing = || internal_error(format!("internal error: key column {c:?} was not read"));
                     last.get(c).map(cursor_key).ok_or_else(missing)
                 };
                 let keys = ti.model.read_key.iter().map(key).collect::<Result<Vec<_>, _>>()?;

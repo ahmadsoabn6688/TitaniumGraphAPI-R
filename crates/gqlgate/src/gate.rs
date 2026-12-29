@@ -529,6 +529,12 @@ mod tests {
             ("schema \"appdb\" contains no exposable base tables (check database.schema)", true),
             ("cannot reach database at h:4000: Error 1049 (42000): Unknown database 'appdb'", true),
             ("jwt.role_lookup: identity table appdb.users does not exist", true),
+            (r#"tables.b: "b" is not among the exposed tables/views of schema "appdb""#, true),
+            (r#"tables.a.relationships.r: target "b" is not among the exposed tables/views"#, true),
+            (
+                r#"role "r" grants permissions on table "b", which is not among the exposed tables of schema "appdb""#,
+                true,
+            ),
             ("jwt.role_lookup: table appdb.users has no column \"role\"", false),
             ("jwt.public_key_file: no PEM block found in key.pem", false),
         ] {

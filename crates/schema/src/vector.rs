@@ -23,6 +23,7 @@ use gqlgate_graphql::{
 };
 use gqlgate_rbac::Identity;
 
+use crate::errors::invalid_input;
 use crate::limits::count_rows;
 use crate::read::{rbac_cond, select_list, where_arg};
 use crate::runtime::{Projection, RoleView, TableInfo, identity};
@@ -87,7 +88,7 @@ fn nearest_field(rv: &Arc<RoleView>, ti: &Arc<TableInfo>, col: &Arc<Column>) -> 
         let metric = p.args.get("metric").and_then(Value::as_str).unwrap_or("COSINE");
         let started = identity(p.ctx).and_then(|id| {
             let function = distance_function(metric);
-            let function = function.ok_or_else(|| format!("unknown vector metric {}", quote(metric)))?;
+            let function = function.ok_or_else(|| invalid_input(format!("unknown vector metric {}", quote(metric))))?;
             Ok((id, function, rv.page_size("first", p.args.get("first").and_then(Value::as_i64))?))
         });
         let (id, function, first) = match started {

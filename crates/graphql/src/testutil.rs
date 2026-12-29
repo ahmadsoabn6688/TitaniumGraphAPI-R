@@ -56,6 +56,7 @@ pub fn input_object(name: &str, f: Vec<(&str, InputValueDef)>) -> TypeDef {
         name: name.into(),
         description: None,
         fields: f.into_iter().map(|(n, f)| (n.into(), f)).collect(),
+        ..Default::default()
     })
 }
 

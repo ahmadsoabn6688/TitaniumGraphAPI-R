@@ -38,6 +38,7 @@ use gqlgate_rbac::{Identity, OpAccess, TableAccess, resolve_native};
 
 use crate::aggregate::count_scalar;
 use crate::cursor::cursor_shape;
+use crate::errors::{invalid_input, permission_error};
 use crate::filter::{FilterChecks, check_query, resolve_filter_ops};
 use crate::limits::count_rows;
 use crate::model::{CatalogModel, RootSpec, TableModel, keyable_column};
@@ -444,6 +445,7 @@ pub(crate) fn native_types(rv: &RoleView) -> Vec<TypeDef> {
                 name: nm.args_type.clone(),
                 description: Some(format!("Arguments of native query {}.", nm.name)),
                 fields: fields.collect(),
+                ..Default::default()
             }));
         }
         if ni.has_connection() {
@@ -497,19 +499,20 @@ impl NativeInfo {
             // The input type has no other field; this guards values that reach
             // the resolver some other way (a preset is never client-settable).
             if !self.client_args.contains(k) {
-                return Err(format!("unknown argument {}", quote(k)).into());
+                return Err(invalid_input(format!("unknown argument {}", quote(k))));
             }
             values.insert(k.clone(), native_bind_value(v.clone()));
         }
         for a in self.client_args() {
             let v = values.entry(a.name.clone()).or_default();
             if v.is_null() && a.required {
-                return Err(format!("argument {} is required", quote(&a.name)).into());
+                return Err(invalid_input(format!("argument {} is required", quote(&a.name))));
             }
         }
         for a in &self.model.args {
             if let Some(p) = self.presets.get(&a.name) {
-                values.insert(a.name.clone(), preset_arg_value(a, &p.value(&id.claims)?)?);
+                let value = p.value(&id.claims).and_then(|v| preset_arg_value(a, &v)).map_err(permission_error)?;
+                values.insert(a.name.clone(), value);
             }
         }
         Ok(values)

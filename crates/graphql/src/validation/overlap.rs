@@ -339,6 +339,7 @@ fn same_value(a: &ValueNode, b: &ValueNode) -> bool {
         (Variable(a), Variable(b)) => a.value == b.value,
         (Int(a), Int(b)) | (Float(a), Float(b)) | (String(a), String(b)) | (Enum(a), Enum(b)) => a == b,
         (Boolean(a), Boolean(b)) => a == b,
+        (Null, Null) => true,
         (List(a), List(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b)),
         (Object(a), Object(b)) => {
             a.len() == b.len()

@@ -14,8 +14,10 @@ use crate::ws::Timings;
 const JSON: &str = "application/json";
 const PLAIN: &str = "text/plain; charset=utf-8";
 
-fn error(message: &str) -> String {
-    format!("{{\"errors\":[{{\"message\":\"{message}\"}}]}}\n")
+/// The body of a request refused with `status`.
+fn error(status: u16, message: &str) -> String {
+    let code = crate::http::status_code(hyper::StatusCode::from_u16(status).unwrap());
+    format!("{{\"errors\":[{{\"message\":\"{message}\",\"extensions\":{{\"code\":\"{code}\"}}}}]}}\n")
 }
 
 fn coded(code: &str, message: &str) -> String {
@@ -65,7 +67,7 @@ async fn answers_queries_and_errors_like_the_go_gateway() {
         (
             r#"{"query":"query A { role } query B { role }"}"#,
             200,
-            "{\"data\":null,\"errors\":[{\"message\":\"Must provide operation name if query contains multiple operations.\",\"locations\":[]}]}\n".into(),
+            "{\"data\":null,\"errors\":[{\"message\":\"Must provide operation name if query contains multiple operations.\",\"locations\":[],\"extensions\":{\"code\":\"validation_failed\"}}]}\n".into(),
         ),
         (
             r#"{"query":"{ fail }"}"#,
@@ -85,7 +87,7 @@ async fn answers_queries_and_errors_like_the_go_gateway() {
     }
     // Authentication comes before the body is looked at.
     let a = f.request("POST", "/graphql", &[("Authorization", "Basic x"), JSON_TYPE], "{").await;
-    assert_eq!(a.parts(), (401, JSON, &*error("Authorization header is not a Bearer token")));
+    assert_eq!(a.parts(), (401, JSON, &*error(401, "Authorization header is not a Bearer token")));
     let a = f.request("POST", "/graphql", &[("Authorization", "Bearer x"), JSON_TYPE], "{").await;
     assert_eq!(a.status, 401);
 }
@@ -192,7 +194,7 @@ async fn routes_and_methods() {
     let a = f.request("POST", "//graphql", &[], "{}").await;
     assert_eq!((a.parts(), a.header("location")), ((307, "", ""), "/graphql"));
 
-    let not_allowed = error("use POST for GraphQL requests");
+    let not_allowed = error(405, "use POST for GraphQL requests");
     for method in ["GET", "PUT", "DELETE", "OPTIONS", "PATCH"] {
         let a = f.request(method, "/graphql", &[], "").await;
         assert_eq!(a.parts(), (405, JSON, &*not_allowed), "{method}");
@@ -561,4 +563,19 @@ async fn shuts_down_gracefully() {
     assert!(request.await.unwrap().contains("context deadline exceeded"));
     assert_eq!(idle.read(&mut [0; 16]).await.unwrap_or(0), 0, "an idle connection is closed");
     assert!(TcpStream::connect(f.addr).await.is_err());
+}
+
+#[test]
+fn refusals_are_coded_by_their_status() {
+    for (status, code) in [
+        (400, "bad_request"),
+        (401, "unauthorized"),
+        (403, "forbidden"),
+        (405, "method_not_allowed"),
+        (413, "payload_too_large"),
+        (429, "too_many_requests"),
+        (503, "service_unavailable"),
+    ] {
+        assert_eq!(crate::http::status_code(hyper::StatusCode::from_u16(status).unwrap()), code);
+    }
 }

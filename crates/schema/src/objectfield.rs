@@ -16,6 +16,7 @@ use gqlgate_graphql::{
 };
 use gqlgate_rbac::Identity;
 
+use crate::errors::{hook_error, internal_error};
 use crate::hooks::{ObjectField, ObjectFieldParams, ObjectFieldResolver, allows};
 use crate::loader::{FieldBatcher, LoaderSet, args_signature, loader_key};
 use crate::relations::Tables;
@@ -162,7 +163,7 @@ impl Hook {
             Value::Row(row) => row
                 .get(c)
                 .cloned()
-                .ok_or_else(|| FieldError::new(format!("internal error: column {} was not read", quote(c)))),
+                .ok_or_else(|| internal_error(format!("internal error: column {} was not read", quote(c)))),
             source => Ok(source.key(c).clone()),
         };
         Ok(Row::new(self.shape.clone(), self.shape.names().iter().map(col).collect::<Result<_, _>>()?))
@@ -171,7 +172,8 @@ impl Hook {
     /// Runs hook code, turning a panic into a field error (its text goes to
     /// the log only).
     async fn guard<T>(&self, run: impl Future<Output = Result<T, FieldError>>) -> Result<T, FieldError> {
-        AssertUnwindSafe(run).catch_unwind().await.unwrap_or_else(|panic| {
+        let done = AssertUnwindSafe(run).catch_unwind().await;
+        done.map(|result| result.map_err(hook_error)).unwrap_or_else(|panic| {
             let text = panic
                 .downcast_ref::<&str>()
                 .map(|s| s.to_string())
@@ -179,7 +181,7 @@ impl Hook {
                 .unwrap_or_default();
             let at = label(&self.field);
             tracing::error!(field = at, panic = text, "object field resolver panicked");
-            Err(format!("{at}: internal error").into())
+            Err(internal_error(format!("{at}: internal error")))
         })
     }
 }

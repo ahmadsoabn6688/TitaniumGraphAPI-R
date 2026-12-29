@@ -546,3 +546,27 @@ fn too_many_errors() {
     let errors = quickly(&format!("{{ complicatedArgs {{ stringListArgField(stringListArg: [{list}]) }} }}"));
     assert!(errors.starts_with("Argument \"stringListArg\" has invalid value [1, 1, "));
 }
+
+/// `null` (which graphql-go v0.8.1 cannot parse) fits where leaving the value
+/// out does.
+#[test]
+fn null_literals() {
+    assert_errors(&[
+        ("{ complicatedArgs { intArgField(intArg: null) stringListArgField(stringListArg: [null]) } }", &[]),
+        ("{ complicatedArgs { complexArgField(complexArg: {requiredField: true, intField: null}) } }", &[]),
+        ("query($x: Int = null) { complicatedArgs { intArgField(intArg: $x) } }", &[]),
+        (
+            "{ complicatedArgs { nonNullIntArgField(nonNullIntArg: null) } }",
+            &["Argument \"nonNullIntArg\" has invalid value null.\nExpected \"Int!\", found null. @1:55"],
+        ),
+        (
+            "{ complicatedArgs { complexArgField(complexArg: {requiredField: null}) } }",
+            &["Argument \"complexArg\" has invalid value {requiredField: null}.\n\
+               In field \"requiredField\": Expected \"Boolean!\", found null. @1:49"],
+        ),
+        (
+            "{ dog { name @include(if: null) } }",
+            &["Argument \"if\" has invalid value null.\nExpected \"Boolean!\", found null. @1:27"],
+        ),
+    ]);
+}

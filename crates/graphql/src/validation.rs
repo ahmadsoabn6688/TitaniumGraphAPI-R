@@ -19,7 +19,7 @@ use self::fragments::{CycleSearch, Fragments};
 use self::overlap::{Merger, PairwiseCheck};
 use self::suggest::{Suggester, did_you_mean};
 use crate::ast::*;
-use crate::error::{GqlError, Location};
+use crate::error::{CODE_VALIDATION_FAILED, GqlError, Location};
 use crate::parser::MAX_DEPTH;
 use crate::schema::{DirectiveLocation, Schema, fields_of, is_composite, is_input, is_leaf};
 use crate::types::{Args, FieldDef, InputObjectDef, ObjectDef, TypeDef, TypeRef};
@@ -98,7 +98,7 @@ pub fn validate(schema: &Schema, doc: &Document) -> Vec<GqlError> {
 /// [`validate`], with "Did you mean ...?" suggestions in the messages only
 /// when `suggest` is true.
 pub fn validate_with(schema: &Schema, doc: &Document, suggest: bool) -> Vec<GqlError> {
-    run(schema, doc, suggest).into_iter().map(|(_, e)| e).collect()
+    run(schema, doc, suggest).into_iter().map(|(_, e)| e.or_code(CODE_VALIDATION_FAILED)).collect()
 }
 
 fn run(schema: &Schema, doc: &Document, suggest: bool) -> Vec<(Rule, GqlError)> {
@@ -673,6 +673,10 @@ impl<'a> Walker<'_, 'a> {
                         count += self.count_messages(of, v, prefix, level + 1)?;
                     }
                     return Ok(count);
+                }
+                (TypeRef::NonNull(_), ValueKind::Null) => {
+                    self.message_work.spend((prefix + MESSAGE) * level)?;
+                    return Ok(1);
                 }
                 (TypeRef::List(of) | TypeRef::NonNull(of), _) => ty = of,
                 (TypeRef::Named(name), _) => break name,

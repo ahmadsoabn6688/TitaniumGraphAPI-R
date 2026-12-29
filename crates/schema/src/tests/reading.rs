@@ -127,7 +127,9 @@ async fn connections_page_and_count() {
         let (nodes, pages) = walk(&g, "posts_connection", "first: 2,", "title").await;
         assert_eq!((nodes.len(), pages), (6, 3), "the last full page has no next one");
         check(&g, "{ posts_connection(first: 0) { nodes { id } page_info { has_next_page end_cursor } total_count } }",
-            r#"{"posts_connection": {"nodes": [], "page_info": {"has_next_page": false, "end_cursor": null}, "total_count": 6}}"#).await;
+            r#"{"posts_connection": {"nodes": [], "page_info": {"has_next_page": true, "end_cursor": null}, "total_count": 6}}"#).await;
+        check(&g, "{ posts_connection(first: 0, where: {id: {_gt: 99}}) { page_info { has_next_page } } }",
+            r#"{"posts_connection": {"page_info": {"has_next_page": false}}}"#).await;
 
         // Only the count is asked for: no page is read, but the arguments are
         // still checked.
@@ -135,17 +137,22 @@ async fn connections_page_and_count() {
         check(&g, "{ posts_connection(where: {score: {_gt: 4}}) { total_count } }", r#"{"posts_connection": {"total_count": 3}}"#).await;
         assert_eq!(executions(&log.take(), "order by `id` limit"), 0);
         assert_eq!(error(&g, r#"{ posts_connection(after: "x") { total_count } }"#).await, "invalid cursor");
-        // A null comparison value, from a variable (there is no null
-        // literal), is an error, not a comparison left out (Go matched every
-        // row). A variable that was not sent leaves the comparison out.
-        assert!(error(&g, "{ posts_connection(where: {id: {_eq: null}}) { total_count } }").await.contains("Unexpected Name \"null\""));
+        // A null comparison value (a literal, or from a variable) is an
+        // error, not a comparison left out (Go matched every row), and so is
+        // one from a variable that was not sent.
         let null_eq = "id._eq: null is not a valid comparison value, use _is_null";
+        assert_eq!(error(&g, "{ posts_connection(where: {id: {_eq: null}}) { total_count } }").await, null_eq);
         let q = "query($w: posts_bool_exp) { posts_connection(where: $w) { total_count } }";
         assert_eq!(messages(&g.run_with("r", "{}", q, r#"{"w": {"id": {"_eq": null}}}"#).await), null_eq);
         let q = "query($v: BigInt) { posts_connection(where: {id: {_eq: $v}}) { total_count } }";
         assert_eq!(messages(&g.run_with("r", "{}", q, r#"{"v": null}"#).await), null_eq);
-        let all = json(r#"{"posts_connection": {"total_count": 6}}"#);
-        assert_eq!(json(&g.data_with("r", q, "{}").await), all);
+        assert_eq!(
+            messages(&g.run_with("r", "{}", q, "{}").await),
+            "where.id._eq: variable $v was not provided; send it or remove the condition"
+        );
+        // A default counts as sent.
+        let q = "query($v: BigInt = 13) { posts_connection(where: {id: {_eq: $v}}) { total_count } }";
+        assert_eq!(json(&g.data_with("r", q, "{}").await), json(r#"{"posts_connection": {"total_count": 1}}"#));
         assert_eq!(error(&g, "{ posts_connection(first: -1) { nodes { id } } }").await, "first must be >= 0");
 
         // A cursor only fits the filter it came from.
@@ -351,8 +358,8 @@ async fn vector_search() {
 async fn string_operators_match_on_tidb() {
     const DDL: &[&str] = &[
         "CREATE TABLE t (id INT PRIMARY KEY, bin VARCHAR(20) NOT NULL, ci VARCHAR(20) COLLATE utf8mb4_general_ci NOT NULL, j JSON)",
-        r#"INSERT INTO t VALUES (1, 'Notes 50%', 'Notes 50%', '{"a": [1, 2]}'), (2, 'notes_500', 'notes_500', '{"b": null}'),
-             (3, 'x!', 'x!', NULL)"#,
+        r#"INSERT INTO t VALUES (1, 'Notes 50%', 'Notes 50%', '{"a": [1, 2], "x.y": 1}'),
+             (2, 'notes_500', 'notes_500', '{"b": null, "b c": 0}'), (3, 'x!', 'x!', NULL)"#,
     ];
     with_db(DDL, |db, schema| async move {
         let g = gate_on(&db, &schema, READ_ALL, Hooks::default()).await.expect("build");
@@ -373,6 +380,13 @@ async fn string_operators_match_on_tidb() {
             (r#"{bin: {_regex: "^n"}}"#, "[2]"),
             (r#"{ci: {_in: ["NOTES_500", "X!"]}}"#, "[2, 3]"),
             ("{j: {_has_key: \"b\"}}", "[2]"),
+            // Keys are matched literally, never as a JSON path.
+            (r#"{j: {_has_key: "b c"}}"#, "[2]"),
+            (r#"{j: {_has_key: "x.y"}}"#, "[1]"),
+            (r#"{j: {_has_key: "x"}}"#, "[]"),
+            (r#"{j: {_has_key: "*"}}"#, "[]"),
+            (r#"{j: {_has_key: "**"}}"#, "[]"),
+            (r#"{_not: {j: {_has_key: "a"}}}"#, "[2]"),
             ("{j: {_contains: {a: [2]}}}", "[1]"),
             ("{j: {_is_null: true}}", "[3]"),
             ("{_or: [{id: {_lt: 2}}, {_not: {id: {_nin: [3]}}}]}", "[1, 3]"),

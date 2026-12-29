@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use self::lexer::{Kind, Lexer, Pos, Token, syntax_error};
 use crate::ast::*;
-use crate::error::GqlError;
+use crate::error::{CODE_PARSE_FAILED, GqlError};
 
 /// How deeply selection sets, lists, objects and types may be nested. The
 /// parser, and everything that walks its result, recurses once per level, so
@@ -24,9 +24,9 @@ type Result<T> = std::result::Result<T, Box<GqlError>>;
 /// [`Definition::TypeSystem`].
 pub fn parse(source: &str) -> std::result::Result<Document, GqlError> {
     if u32::try_from(source.len()).is_err() {
-        return Err(GqlError::new("The GraphQL document is too large."));
+        return Err(GqlError::new("The GraphQL document is too large.").or_code(CODE_PARSE_FAILED));
     }
-    parse_document(source).map_err(|e| *e)
+    parse_document(source).map_err(|e| e.or_code(CODE_PARSE_FAILED))
 }
 
 fn parse_document(source: &str) -> Result<Document> {
@@ -329,8 +329,7 @@ impl<'a> Parser<'a> {
 
     // Values.
 
-    /// A literal or, unless `constant`, a variable. Like in graphql-go there
-    /// is no null literal.
+    /// A literal or, unless `constant`, a variable.
     fn value(&mut self, constant: bool) -> Result<ValueNode> {
         let start = self.token.start;
         let kind = match self.token.kind {
@@ -357,11 +356,12 @@ impl<'a> Parser<'a> {
             Kind::Int => ValueKind::Int(self.advance()?.value.into()),
             Kind::Float => ValueKind::Float(self.advance()?.value.into()),
             Kind::String | Kind::BlockString => ValueKind::String(self.advance()?.value.into()),
-            Kind::Name if self.token.value != "null" => {
+            Kind::Name => {
                 let word = self.advance()?.value;
                 match &*word {
                     "true" => ValueKind::Boolean(true),
                     "false" => ValueKind::Boolean(false),
+                    "null" => ValueKind::Null,
                     _ => ValueKind::Enum(word.into()),
                 }
             }

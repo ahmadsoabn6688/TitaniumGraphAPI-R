@@ -241,11 +241,15 @@ pub struct EnumValueDef {
     pub deprecation_reason: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct InputObjectDef {
     pub name: Arc<str>,
     pub description: Option<String>,
     pub fields: IndexMap<Arc<str>, InputValueDef>,
+    /// A filter (a `where`): a field given a variable that was not sent is
+    /// not left out, which would widen the filter, but is coerced to a
+    /// [`Value::Error`] for the resolver to report.
+    pub filter: bool,
 }
 
 /// The input of [`crate::Schema::new`]. The built-in scalars (String, Int,

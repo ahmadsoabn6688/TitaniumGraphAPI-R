@@ -27,6 +27,7 @@ use gqlgate_graphql::{
 use parking_lot::Mutex;
 
 use crate::cursor::go_json_map;
+use crate::errors::{hook_error, internal_error};
 use crate::filter::plain_sql_name;
 use crate::limits::count_rows;
 use crate::read::ListArgs;
@@ -145,7 +146,7 @@ impl KeyIndex {
     pub fn new<S: AsRef<str>>(ti: &TableInfo, join_cols: &[S]) -> Result<Self, FieldError> {
         let cols = join_cols.iter().map(|c| ti.table.column(c.as_ref()).cloned()).collect::<Option<_>>();
         cols.map(|cols| Self { cols })
-            .ok_or_else(|| FieldError::new(format!("internal error: a join column of {:?} is missing", ti.table.name)))
+            .ok_or_else(|| internal_error(format!("internal error: a join column of {:?} is missing", ti.table.name)))
     }
 
     fn weighted(&self) -> impl Iterator<Item = (usize, &Arc<Column>)> {
@@ -396,7 +397,7 @@ impl<T: Clone + Send + 'static> RelLoader<T> {
                 return Err(e);
             }
             if !res.loaded.contains(sig) {
-                return Err("internal error: a relationship key was not registered".into());
+                return Err(internal_error("internal error: a relationship key was not registered"));
             }
         }
         Ok(res.by_key.get(sig).cloned())
@@ -461,13 +462,14 @@ impl<P: Send + 'static> FieldBatcher<P> {
                 return Ok(vals);
             }
             let (label, got, want) = (&self.label, vals.len(), tickets.len());
-            Err(format!("{label}: ResolveBatch returned {got} results for {want} rows").into())
+            Err(hook_error(format!("{label}: ResolveBatch returned {got} results for {want} rows").into()))
         });
         match vals {
             Ok(vals) => results.extend(tickets.into_iter().zip(vals.into_iter().map(Ok))),
             Err(e) => results.extend(tickets.into_iter().map(|t| (t, Err(e.clone())))),
         }
-        results.remove(&ticket).unwrap_or_else(|| Err("internal error: an object field row was not queued".into()))
+        let lost = || Err(internal_error("internal error: an object field row was not queued"));
+        results.remove(&ticket).unwrap_or_else(lost)
     }
 }
 
@@ -481,7 +483,7 @@ pub(crate) fn parent_key<S: AsRef<str>>(source: &Value, cols: &[S]) -> Result<Op
     for c in cols.iter().map(AsRef::as_ref) {
         let v = match source {
             Value::Row(row) => {
-                row.get(c).ok_or_else(|| FieldError::new(format!("internal error: column {c:?} was not read")))?
+                row.get(c).ok_or_else(|| internal_error(format!("internal error: column {c:?} was not read")))?
             }
             source => source.key(c),
         };

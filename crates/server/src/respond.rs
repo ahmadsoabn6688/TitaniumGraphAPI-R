@@ -8,7 +8,7 @@ use gqlgate_graphql::ast::{Definition, Document, OperationDefinition};
 use gqlgate_graphql::exec::write_json_str;
 use gqlgate_graphql::{ExecContext, ExecParams, GqlError, Map, Response, execute};
 use gqlgate_rbac::Identity;
-use gqlgate_schema::{CODE_RESPONSE_TOO_LARGE, CODE_TIMEOUT, ResponseTracker};
+use gqlgate_schema::{CODE_INTERNAL_ERROR, CODE_RESPONSE_TOO_LARGE, CODE_TIMEOUT, ResponseTracker};
 
 use crate::limits::{check_document, check_operation};
 use crate::request::GraphqlRequest;
@@ -17,6 +17,8 @@ use crate::{ContextExt, RoleSchema, State, introspection};
 /// Ends an error message when a mutation of the request has committed
 /// nonetheless.
 const MUTATION_APPLIED_NOTE: &str = " (the mutation itself was applied; do not retry it)";
+/// The `extensions` flag on the errors of a request whose mutation committed.
+const MUTATION_APPLIED: &str = "mutation_applied";
 
 /// The `extensions.code` of a request over server.max_query_depth,
 /// max_operations, max_aliases or max_query_cost.
@@ -49,9 +51,7 @@ impl Rejected {
 
 /// An error with an `extensions.code`.
 fn coded(code: &str, message: impl Into<String>) -> GqlError {
-    let mut ext = Map::new();
-    ext.insert("code".into(), code.into());
-    GqlError { extensions: Some(Arc::new(ext)), ..GqlError::new(message) }
+    GqlError::new(message).or_code(code)
 }
 
 /// The parsed and validated document of a request, from the role's cache
@@ -157,6 +157,10 @@ pub(crate) async fn run(op: Operation<'_>, ext: &ContextExt, out: &mut Vec<u8>) 
     if tracker.exceeded() {
         limit_response(&mut response, tracker.committed());
     }
+    if tracker.committed() {
+        flag_applied(&mut response);
+    }
+    code_unclassified(&mut response);
     log(op.st, &op.id.role, op.name, started, response.errors.len());
     encode(&response, server.response_byte_limit(), tracker.committed(), out);
     if let Some(key) = introspection.filter(|_| response.errors.is_empty()) {
@@ -200,7 +204,27 @@ fn timed_out(committed: bool) -> Response {
 
 fn note_applied(message: &mut String, ext: &mut Map) {
     message.push_str(MUTATION_APPLIED_NOTE);
-    ext.insert("mutation_applied".into(), true.into());
+    ext.insert(MUTATION_APPLIED.into(), true.into());
+}
+
+/// Marks every error of a request in which a mutation committed. Each
+/// mutation root field commits on its own, so a later field that fails (or a
+/// read under a `returning`) leaves the earlier writes in place, and null
+/// propagation can make `data` null: the flag is then the only sign of them.
+fn flag_applied(response: &mut Response) {
+    for e in &mut response.errors {
+        let mut ext = e.extensions.as_deref().cloned().unwrap_or_default();
+        ext.insert(MUTATION_APPLIED.into(), true.into());
+        e.extensions = Some(Arc::new(ext));
+    }
+}
+
+/// Gives every error that has no code `internal_error`: the gateway, its
+/// engine and the hooks code what they report, so one without is a fault the
+/// gateway did not foresee.
+fn code_unclassified(response: &mut Response) {
+    let errors = std::mem::take(&mut response.errors);
+    response.errors = errors.into_iter().map(|e| e.or_code(CODE_INTERNAL_ERROR)).collect();
 }
 
 /// Turns a request that ran over server.max_response_rows into a failure:
@@ -314,6 +338,20 @@ mod tests {
         assert_eq!(r.errors[2].message, "other");
         assert!(r.errors[2].extensions.is_none());
         assert!(!limit_error.extensions.unwrap().contains_key("mutation_applied"), "a shared map was modified");
+    }
+
+    #[tokio::test]
+    async fn every_error_tells_about_a_commit() {
+        let coded = field("Int", |_| Resolved::err(FieldError::coded("data_too_long", "too long")));
+        let plain = field("Int", |_| Resolved::err("plain"));
+        let s = schema(vec![("Query", vec![("a", coded), ("b", plain)])]);
+        let mut r = run_query(&s, "{ a b }").await;
+        flag_applied(&mut r);
+        for e in &r.errors {
+            assert_eq!(e.extensions.as_ref().unwrap().get(MUTATION_APPLIED), Some(&true.into()), "{}", e.message);
+        }
+        assert_eq!(r.errors[0].code(), Some("data_too_long"), "the code stays");
+        assert_eq!(r.errors[1].message, "plain", "only the timeout and limit messages say it");
     }
 
     #[test]

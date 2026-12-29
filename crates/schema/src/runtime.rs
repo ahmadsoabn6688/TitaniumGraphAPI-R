@@ -15,6 +15,7 @@ use gqlgate_db::Db;
 use gqlgate_graphql::{ExecContext, FieldError, RowShape, TypeRef};
 use gqlgate_rbac::{ArgPreset, Identity, TableAccess};
 
+use crate::errors::internal_error;
 use crate::filter::CustomOp;
 use crate::hooks::{Hooks, ObjectField};
 use crate::model::{CatalogModel, TableModel};
@@ -146,10 +147,10 @@ pub(crate) struct NativeInfo {
 impl RoleView {
     /// The view of a table a relationship points at.
     pub fn table(&self, name: &str) -> Result<&Arc<TableInfo>, FieldError> {
-        self.tables.get(name).ok_or_else(|| FieldError::new(format!("internal error: no table view for {name:?}")))
+        self.tables.get(name).ok_or_else(|| internal_error(format!("internal error: no table view for {name:?}")))
     }
     pub fn db(&self) -> Result<&Db, FieldError> {
-        self.shared.db.as_ref().ok_or_else(|| FieldError::new("internal error: no database"))
+        self.shared.db.as_ref().ok_or_else(|| internal_error("internal error: no database"))
     }
     /// `schema`.`table`
     pub fn qualified(&self, t: &Table) -> String {
@@ -197,5 +198,6 @@ impl TableInfo {
 
 /// The caller of the current request.
 pub(crate) fn identity(ctx: &ExecContext) -> Result<Arc<Identity>, FieldError> {
-    ctx.data::<Identity>().ok_or_else(|| FieldError::new("unauthenticated request"))
+    // The server always installs one: without it the gateway is embedded wrong.
+    ctx.data::<Identity>().ok_or_else(|| internal_error("unauthenticated request"))
 }

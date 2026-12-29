@@ -304,6 +304,30 @@ async fn run_waits_for_the_schema_and_stops() {
     env.drop().await;
 }
 
+/// A seeder creates tables one by one: a config naming one that is not there
+/// yet is retried during the startup wait, like an empty schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_waits_for_a_configured_table() {
+    let Some(env) = Env::new().await else { return };
+    env.table("a", "id BIGINT PRIMARY KEY").await;
+    let port = free_port().await;
+    let addr = format!("127.0.0.1:{port}");
+    env.write(&format!("port: {port}"), "tables: {b: {description: seeded later}}");
+    let yaml = std::fs::read_to_string(&env.path).unwrap();
+    std::fs::write(&env.path, yaml.replace("schema: ", "startup_wait_seconds: 60, schema: ")).unwrap();
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let path = env.path.clone();
+    let running = tokio::spawn(async move { run(&path, Registry::default(), async { _ = stopped.await }).await });
+    sleep(Duration::from_secs(1)).await;
+    assert!(!running.is_finished() && !healthy(&addr).await);
+    env.table("b", "id BIGINT PRIMARY KEY").await;
+    eventually("the gateway is up", async || healthy(&addr).await).await;
+    stop.send(()).unwrap();
+    assert_eq!(text(timeout(Duration::from_secs(10), running).await.unwrap().unwrap()), "");
+    env.drop().await;
+}
+
 #[tokio::test]
 async fn unreachable_database() {
     // Needs no database: nothing listens on port 1.

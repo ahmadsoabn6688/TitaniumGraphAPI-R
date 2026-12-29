@@ -33,6 +33,11 @@ const BCRYPT_COST: u32 = 10;
 /// The one answer for an unknown username and for a wrong password.
 const INVALID: &str = "invalid username or password";
 
+/// The `extensions.code` of each refusal, so clients need not match texts.
+const CODE_INVALID_CREDENTIALS: &str = "invalid_credentials";
+const CODE_TOO_MANY_ATTEMPTS: &str = "too_many_attempts";
+const CODE_ACCOUNT_DISABLED: &str = "account_disabled";
+
 /// What the password of an unknown username is checked against: skipping
 /// bcrypt would answer faster than for an existing account. Hashed once, at
 /// registration, with the cost of real hashes.
@@ -134,7 +139,7 @@ async fn signup(ctx: ExecContext, args: Arc<Map>) -> FieldResult {
 async fn signin(ctx: ExecContext, args: Arc<Map>) -> FieldResult {
     let username = text(&args, "username");
     if THROTTLE.locked(username, Instant::now()) {
-        return Err("too many attempts, try again later".into());
+        return Err(FieldError::coded(CODE_TOO_MANY_ATTEMPTS, "too many attempts, try again later"));
     }
     let gate = Gate::from_context(&ctx).ok_or("gateway unavailable")?;
     let found = gate
@@ -155,12 +160,12 @@ async fn signin(ctx: ExecContext, args: Arc<Map>) -> FieldResult {
     let matches = matches.await.map_err(|e| e.to_string())?;
     let Some((id, _, active)) = account.filter(|_| matches) else {
         THROTTLE.failed(username, Instant::now());
-        return Err(INVALID.into());
+        return Err(FieldError::coded(CODE_INVALID_CREDENTIALS, INVALID));
     };
     THROTTLE.succeeded(username);
     // Only who knows the password learns that the account is disabled.
     if active.unwrap_or(0) == 0 {
-        return Err("account is disabled".into());
+        return Err(FieldError::coded(CODE_ACCOUNT_DISABLED, "account is disabled"));
     }
     token(&gate, id)
 }

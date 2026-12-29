@@ -5,7 +5,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use crate::ast::{self, ValueKind, ValueNode};
-use crate::error::{GqlError, Location};
+use crate::error::{FieldError, GqlError, Location};
 use crate::exec::to_json_string;
 use crate::gofmt::{format_json_value, quote};
 use crate::schema::Schema;
@@ -37,9 +37,9 @@ impl From<ast::Loc> for Location {
 ///
 /// A variable sent as null is present as null; one not sent at all (and
 /// without a default) is absent. The difference matters inside input objects:
-/// an absent variable leaves the field out, a null one sets it to null (see
-/// [`value_from_ast`]). graphql-go dropped both, so `{id: {_eq: $v}}` with
-/// `$v = null` matched every row.
+/// an absent variable leaves the field out (in a filter, it makes the field
+/// an error), a null one sets it to null (see [`value_from_ast`]). graphql-go
+/// dropped both, so `{id: {_eq: $v}}` with `$v = null` matched every row.
 pub fn get_variable_values(
     schema: &Schema,
     definitions: &[ast::VariableDefinition],
@@ -158,10 +158,10 @@ fn parse_enum(e: &EnumDef, value: &Value) -> Option<Value> {
     some(e.values.get(value.as_str()?).map(|v| v.value.clone()))
 }
 
-/// The internal value of a literal; null when it does not fit the type.
-/// Variables are taken as they are (they were coerced already).
+/// The internal value of a literal; null when it does not fit the type, or
+/// is `null`. Variables are taken as they are (they were coerced already).
 pub fn value_from_ast(schema: &Schema, node: Option<&ValueNode>, ty: &TypeRef, variables: Option<&Map>) -> Value {
-    let Some(node) = node else {
+    let Some(node) = node.filter(|n| !matches!(n.kind, ValueKind::Null)) else {
         return Value::Null;
     };
     if let ValueKind::Variable(name) = &node.kind {
@@ -183,14 +183,14 @@ pub fn value_from_ast(schema: &Schema, node: Option<&ValueNode>, ty: &TypeRef, v
                 let mut obj = Map::new();
                 for (name, field) in &def.fields {
                     // A field given as a variable that was not sent is left
-                    // out (or defaulted); one sent as null is null, so that a
-                    // null comparison or value reaches the resolver instead of
-                    // vanishing from the filter.
+                    // out (or defaulted), except in a filter; one sent as null
+                    // is null, so that a null comparison or value reaches the
+                    // resolver instead of vanishing from the filter.
                     let v = match fields.iter().rev().find(|f| f.name.value == *name) {
                         Some(f) => match &f.value.kind {
                             ValueKind::Variable(var) => match variables.and_then(|v| v.get(&var.value)) {
                                 Some(v) => Some(v.clone()),
-                                None => some(field.default_value.clone()),
+                                None => some(field.default_value.clone()).or_else(|| def.filter.then(|| unsent(var))),
                             },
                             _ => Some(value_from_ast(schema, Some(&f.value), &field.ty, variables)),
                         },
@@ -207,6 +207,12 @@ pub fn value_from_ast(schema: &Schema, node: Option<&ValueNode>, ty: &TypeRef, v
             _ => Value::Null,
         },
     }
+}
+
+/// What a filter field given an unsent variable is coerced to.
+fn unsent(var: &ast::Name) -> Value {
+    let message = format!("variable ${} was not provided; send it or remove the condition", var.value);
+    Value::Error(Arc::new(FieldError::new(message)))
 }
 
 fn enum_from_literal(e: &EnumDef, node: &ValueNode) -> Option<Value> {
@@ -332,7 +338,8 @@ pub fn is_valid_input_value(schema: &Schema, value: &Value, ty: &TypeRef) -> (bo
 /// the reasons when it is not. Variables are assumed to fit. The reasons are
 /// not limited here: [`crate::validate`] checks beforehand what they cost.
 pub fn is_valid_literal_value(schema: &Schema, ty: &TypeRef, node: Option<&ValueNode>) -> (bool, Vec<String>) {
-    let Some(node) = node else {
+    // `null` fits where leaving the value out does.
+    let Some(node) = node.filter(|n| !matches!(n.kind, ValueKind::Null)) else {
         return match ty {
             TypeRef::NonNull(t) => (false, vec![found_null(t)]),
             _ => (true, Vec::new()),
@@ -425,6 +432,7 @@ fn write_node(n: &ValueNode, out: &mut String) {
         ValueKind::Int(s) | ValueKind::Float(s) | ValueKind::Enum(s) => out.push_str(s),
         ValueKind::String(s) => out.push_str(&quote(s)),
         ValueKind::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        ValueKind::Null => out.push_str("null"),
         ValueKind::List(items) => {
             out.push('[');
             for (i, v) in items.iter().enumerate() {

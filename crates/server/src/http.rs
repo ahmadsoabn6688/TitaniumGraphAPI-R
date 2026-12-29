@@ -415,24 +415,38 @@ fn with_type(code: StatusCode, content_type: &'static str, body: impl Into<Bytes
 /// A GraphQL-shaped error body, so clients can handle these failures with
 /// the same code path as query errors.
 pub(crate) fn json_error(status: StatusCode, message: &str) -> Reply {
-    error_body(status, message, None)
+    error_body(status, message, &status_code(status))
 }
 
-/// [`json_error`] with an `extensions.code`.
+/// [`json_error`] with a more specific `extensions.code` than the status's.
 pub(crate) fn coded_error(status: StatusCode, code: &str, message: &str) -> Reply {
-    error_body(status, message, Some(code))
+    error_body(status, message, code)
 }
 
-fn error_body(status: StatusCode, message: &str, code: Option<&str>) -> Reply {
+fn error_body(status: StatusCode, message: &str, code: &str) -> Reply {
     let mut out = br#"{"errors":[{"message":"#.to_vec();
     write_json_str(message, &mut out);
-    if let Some(code) = code {
-        out.extend_from_slice(br#","extensions":{"code":"#);
-        write_json_str(code, &mut out);
-        out.push(b'}');
-    }
-    out.extend_from_slice(b"}]}\n");
+    out.extend_from_slice(br#","extensions":{"code":"#);
+    write_json_str(code, &mut out);
+    out.extend_from_slice(
+        b"}}]}
+",
+    );
     with_type(status, "application/json", out)
+}
+
+/// The `extensions.code` of a request refused before execution, when nothing
+/// more specific applies: the status's reason phrase in snake case
+/// ("bad_request", "unauthorized", "forbidden"). A WebSocket operation
+/// refused for the same reason gets the same code.
+pub(crate) fn status_code(status: StatusCode) -> String {
+    let reason = status.canonical_reason().unwrap_or("error");
+    reason
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+        .map(|c| c.to_ascii_lowercase())
+        .collect::<String>()
+        .replace(' ', "_")
 }
 
 /// What Go's `http.Error` sends (its `X-Content-Type-Options: nosniff`

@@ -7,7 +7,9 @@ use crate::runtime::RoleView;
 
 // `extensions.code` values. They classify what went wrong so clients can
 // react (show a "name taken" message, retry a conflict) without parsing
-// messages.
+// messages. Every error the gateway reports has one; README "Errors" lists
+// them.
+pub use gqlgate_graphql::{CODE_INTERNAL_ERROR, CODE_PARSE_FAILED, CODE_VALIDATION_FAILED};
 /// Duplicate value for a unique key.
 pub const CODE_CONSTRAINT_VIOLATION: &str = "constraint_violation";
 /// Missing parent, or the row is still referenced.
@@ -32,6 +34,17 @@ pub const CODE_PERMISSION_ERROR: &str = "permission_error";
 pub const CODE_RESPONSE_TOO_LARGE: &str = "response_too_large";
 /// Stored JSON does not fit its declared json_type.
 pub const CODE_JSON_SHAPE_MISMATCH: &str = "json_shape_mismatch";
+/// A `where` that cannot be run: a null, or a variable that was not sent, in
+/// it, a column or operator the role may not filter on, a value that does not
+/// fit its column.
+pub const CODE_INVALID_FILTER: &str = "invalid_filter";
+/// An `after` cursor that is malformed or comes from another filter.
+pub const CODE_INVALID_CURSOR: &str = "invalid_cursor";
+/// Any other argument or input value a generated field cannot use (an empty
+/// `_set`, a negative `first`, a column that may not be written).
+pub const CODE_INVALID_INPUT: &str = "invalid_input";
+/// An error a hook returned without a code of its own.
+pub const CODE_HOOK_ERROR: &str = "hook_error";
 
 const GENERIC: &str = "database error (enable server.expose_db_errors to see details)";
 
@@ -96,6 +109,28 @@ impl RoleView {
         }
         FieldError::coded(code, msg)
     }
+}
+
+pub(crate) fn invalid_input(e: impl Into<FieldError>) -> FieldError {
+    e.into().or_code(CODE_INVALID_INPUT)
+}
+
+pub(crate) fn invalid_filter(e: impl Into<FieldError>) -> FieldError {
+    e.into().or_code(CODE_INVALID_FILTER)
+}
+
+pub(crate) fn internal_error(e: impl Into<FieldError>) -> FieldError {
+    e.into().or_code(CODE_INTERNAL_ERROR)
+}
+
+pub(crate) fn hook_error(e: FieldError) -> FieldError {
+    e.or_code(CODE_HOOK_ERROR)
+}
+
+/// A permission that cannot be applied to this caller (its row filter, check
+/// or preset needs a claim the token does not have) or does not exist.
+pub(crate) fn permission_error(e: impl Into<FieldError>) -> FieldError {
+    e.into().or_code(CODE_PERMISSION_ERROR)
 }
 
 pub(crate) fn response_too_large(max_rows: u64) -> FieldError {

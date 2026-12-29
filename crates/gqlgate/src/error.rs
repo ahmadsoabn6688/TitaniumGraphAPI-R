@@ -17,13 +17,18 @@ impl GateError {
     }
 
     /// Whether this is a transient "dependencies still coming up" condition
-    /// worth retrying (as opposed to a real misconfiguration).
+    /// worth retrying at startup (as opposed to a real misconfiguration). A
+    /// hot reload never asks: a config naming a missing table is rejected
+    /// there at once.
     pub(crate) fn is_not_ready(&self) -> bool {
         [
             "cannot reach database",             // not accepting connections
             "contains no exposable base tables", // the schema exists but is not seeded yet
             "Unknown database",                  // the schema is not created yet
             "does not exist",                    // the identity table or schema is not created yet
+            // A table the config (tables:, a relationship target or a role)
+            // names is not created yet: the seeder is still running.
+            "is not among the exposed tables",
         ]
         .iter()
         .any(|s| self.0.contains(s))

@@ -339,7 +339,8 @@ database:
   max_open_conns: 10       # pool size (default 10)
   max_idle_conns: 5        # connections kept open when idle (default 5)
   query_timeout_seconds: 30  # per-request execution timeout (default 30)
-  startup_wait_seconds: 60 # retry startup while the database comes up (default 0 = fail at once)
+  startup_wait_seconds: 60 # retry startup while the database, its schema or the tables the
+                           # config names come up (default 0 = fail at once)
 
 server:
   host: 127.0.0.1
@@ -1587,7 +1588,9 @@ always orders by the PK (there is deliberately no offset list field and no
 arbitrary `order_by`). The cursor is opaque, encodes the last row's PK exactly
 (`BINARY`/`VARBINARY` key bytes included), and is bound to the query's `where`,
 so it can't be replayed against a different filter. `first` is clamped to
-`schema_gen.max_page_size`. `total_count` is a separate field whose `COUNT`
+`schema_gen.max_page_size`. `first: 0` returns no nodes and a null
+`end_cursor`, and `has_next_page` says whether any row matches (one row is
+read to tell). `total_count` is a separate field whose `COUNT`
 runs only when selected (skip it for the fastest paging on huge tables).
 Connections are generated for tables whose primary key (or declared
 `primary_key`, for views and keyless tables) the role can read; other readable
@@ -1716,7 +1719,9 @@ index scan, so on a `*_ci` column `_starts_with` renders as `(col LIKE ? ESCAPE
 '!' AND col COLLATE utf8mb4_bin LIKE ? ESCAPE '!')` with the pattern bound
 twice: the first half keeps the range scan on the column's index, the second
 enforces the case. JSON columns keep their own **`_contains`**
-(`JSON_CONTAINS`) and **`_has_key`** (`JSON_CONTAINS_PATH`).
+(`JSON_CONTAINS`) and **`_has_key`** (a top-level key, compared literally
+against `JSON_KEYS`: `"a b"`, `"x.y"` and `"*"` are key names, not JSON
+paths).
 
 Case-insensitivity on `*_ci` columns relies on TiDB's new collation
 framework (the default since v4.0). On a cluster bootstrapped with
@@ -1739,26 +1744,37 @@ regexes scan. Restrict them per role with the filter surface below.
 
 ### Null values and variables
 
-GraphQL tells a variable **sent as `null`** apart from one **not sent at all**,
-and so does the gateway:
+GraphQL tells a **`null`** (written in the query, or a variable sent as
+`null`) apart from a variable **not sent at all**, and so does the gateway:
 
-| In an input object (`where`, `_set`, `object(s)`, `args`) | Variable not sent | Variable sent as `null` |
+| In an input object (`where`, `_set`, `object(s)`, `args`) | Variable not sent | `null`, or a variable sent as `null` |
 |---|---|---|
-| a comparison, e.g. `{id: {_eq: $v}}` | left out of the filter | error `id._eq: null is not a valid comparison value, use _is_null` |
-| a filter field, e.g. `{id: $c}`, `{author: $r}`, `{_not: $n}`, `{_and: $l}` | left out | error `id: null is not a valid filter; leave the field out instead` |
-| an `_in` / `_nin` item | | refused by validation (`Expected "BigInt!", found null`) |
+| a comparison, e.g. `{id: {_eq: $v}}` | error `where.id._eq: variable $v was not provided; send it or remove the condition` | error `id._eq: null is not a valid comparison value, use _is_null` |
+| a filter field, e.g. `{id: $c}`, `{author: $r}`, `{_not: $n}`, `{_and: $l}` | error `where.id: variable $c was not provided; …` | error `id: null is not a valid filter; leave the field out instead` |
+| an `_in` / `_nin` item | refused by validation (the item type is non-null, so the variable must be too) | refused by validation (`Expected "BigInt!", found null`) |
 | `_set: {body: $v}` | the column is not updated | the column is set to `NULL` |
 | `object: {body: $v}` (insert) | the column default | `NULL` (a `NOT NULL` column: `not_null_violation`) |
 | a native query argument | `NULL` | `NULL` |
 | a field with a default | the default | `null`, not the default |
 
-A null in a filter is refused because leaving it out would **widen** the
-filter: `delete_posts(where: {id: {_eq: $id}})` with `$id = null` would
-otherwise match, and delete, every row the role can reach. To match NULLs, use
-`_is_null: true`. A whole `where: $w` sent as `null` means "no filter", as
-leaving it out does; `delete_<t>` and `update_<t>` take a non-null `where`,
-so validation refuses that one. There is no `null` *literal* in queries (as in
-the Go version): nulls come from variables.
+Both kinds of error have `extensions.code: invalid_filter` and stop the field
+before anything runs. A filter refuses them because leaving the condition
+out would **widen** it: `delete_posts(where: {id: {_eq: $id}})` with `$id`
+null or forgotten would otherwise match, and delete, every row the role can
+reach. This holds wherever a filter is: in `where` of reads, aggregates,
+connections, lists, vector search, native queries, updates, deletes and
+subscriptions, in relationship filters, in `_and` / `_or` / `_not`, and in
+the `where` of nested relationship fields and aggregates. The error names the
+place (`where._or[1].author.id._eq`). A variable with a default in the
+operation (`$id: BigInt = 1`) counts as sent. To match NULLs, use
+`_is_null: true`.
+
+An **argument** that is `null` (`where: null`, `first: null`, or a variable
+sent as `null`) counts as not given, as in the Go version: a whole `where`
+that is null or not sent means "no filter". `delete_<t>` and `update_<t>`
+take a non-null `where`, so validation refuses a null one there, and a
+required (`!`) argument or input field refuses `null` with
+`Expected "Int!", found null.`
 
 ### Custom operators
 
@@ -1942,6 +1958,19 @@ an update or delete stays a single statement):
 - `returning` is read before the after-hooks run, so it shows the rows as
   the mutation wrote them; changes an after-hook makes through `ev.tx` are
   not reflected in it.
+- **Each mutation root field is its own transaction; a request with several
+  is not atomic.** In `mutation { a: insert_posts(…) b: update_users(…) }`
+  the fields run one after another and each commits on its own: a field
+  that fails does not undo the ones before it. Whether the ones after it
+  still run follows GraphQL's null propagation: after a nullable field
+  (`insert_<t>_one`, `update_<t>_by_pk`, `delete_<t>_by_pk`, …) fails, it is
+  `null` and the next fields run; after a non-null one (`insert_<t>`,
+  `update_<t>`, `delete_<t>`) fails, `data` becomes `null` and the rest are
+  skipped. When a field fails after another committed, every error of the
+  response carries `extensions.mutation_applied: true`, also when `data` is
+  `null` (see [Errors](#errors)). Writes that must succeed or fail together
+  belong in one root field (one `insert_<t>` with several objects is one
+  transaction) or in a custom mutation from `hooks/`.
 
 Each table has its own `<t>_mutation_response` object, and
 `mutation_response` is an **interface** they implement. For Apollo Client's
@@ -2075,11 +2104,18 @@ mutation { delete_users_by_username(username: "temp") { id } }
 
 ### Errors
 
-Errors follow the GraphQL spec, and carry an `extensions.code`:
+Errors follow the GraphQL spec, and every one carries an `extensions.code`,
+so a client can react without parsing messages:
 
-| `extensions.code` | Cause (TiDB/MySQL error) |
+| `extensions.code` | Cause |
 |---|---|
-| `constraint_violation` | duplicate value for a unique key (1062, 1586) |
+| `parse_failed` | the query is not valid GraphQL syntax (or too large or too deeply nested to parse); `data` is `null` |
+| `validation_failed` | the query does not fit the role's schema (unknown field, wrong argument type, `null` for a required argument, …), names no operation it can run, or its variables do not fit their declared types; nothing ran, `data` is `null` |
+| `invalid_filter` | a `where` the gateway refuses: `null` or a variable that was not sent in it (see [Null values](#null-values-and-variables)), a column or operator the role may not filter on, a value that does not fit its column, relationship filters nested too deeply |
+| `invalid_cursor` | an `after` cursor that is malformed, or comes from another filter |
+| `invalid_input` | any other argument or input value a generated field cannot use: an empty `_set`, a value that does not fit its column, a negative `first` / `limit` / `offset`, a column that may not be written, an unknown `order_by` column, a missing required native query argument |
+| `permission_error` | a row failed the role's insert/update `check`, or a written row could not be found again to verify it; or a permission needs a JWT claim the token does not have (row filter, check, preset), or does not allow the operation at all |
+| `constraint_violation` | duplicate value for a unique key (TiDB error 1062, 1586) |
 | `foreign_key_violation` | referenced row missing (1452) or row still referenced (1451) |
 | `not_null_violation` | `NULL` into a `NOT NULL` column (1048, 1364) |
 | `data_too_long` | value longer than the column (1406) |
@@ -2088,13 +2124,12 @@ Errors follow the GraphQL spec, and carry an `extensions.code`:
 | `conflict` | lock wait timeout, deadlock, write conflict or schema change during the transaction (1205, 1213, 8002, 8022, 8028, 9007); retry |
 | `timeout` | the request ran past `database.query_timeout_seconds` |
 | `database_error` | anything else the database reported |
-| `permission_error` | a row failed the role's insert/update `check`, or a written row could not be found again to verify it |
 | `response_too_large` | `server.max_response_rows` / `max_response_bytes` exceeded |
 | `json_shape_mismatch` | stored JSON does not fit its declared [`json_type`](#typed-json-columns) |
-
-Requests refused before they run (see below) carry codes too:
-`bad_request`, `unsupported_media_type`, `request_timeout`,
-`too_many_requests`, `query_too_complex` and `introspection_disabled`.
+| `hook_error` | a hook (lifecycle hook, custom field, object field) returned an error without a code of its own; a hook's own code (`FieldError::coded`) is kept |
+| `internal_error` | a fault of the gateway, not of the request: a panic, a broken invariant (the text is logged) |
+| `invalid_credentials`, `too_many_attempts`, `account_disabled` | the sample `signin` hook (`hooks/src/auth.rs`): an unknown username or wrong password, a username locked after repeated failures, a disabled account |
+| `bad_request`, `query_too_complex`, `introspection_disabled`, `unauthorized`, `forbidden`, `method_not_allowed`, `request_timeout`, `unsupported_media_type`, `too_many_requests`, `service_unavailable` | a request refused before it runs, with an HTTP status other than 200 (see the table below). A refusal without a more specific code has the status's reason phrase in snake case. Over a WebSocket the same refusals have the same codes, plus `too_many_requests` (subscription limits) and `service_unavailable` (no execution slot in time, re-authentication busy) |
 
 ```json
 { "data": { "insert_users_one": null },
@@ -2107,12 +2142,18 @@ the conflicting value, key names or SQL) is logged server-side and only
 returned with `server.expose_db_errors: true`, which also adds
 `db_error_number` (`server.debug` only logs). The same mapping covers errors
 raised at `COMMIT` (e.g. an optimistic-transaction write conflict). Errors
-returned by hooks pass through unchanged.
+returned by hooks keep their message, and their code if they set one
+(`FieldError::coded("payment_declined", "…")`); otherwise they get
+`hook_error`.
 
 Two flags in `extensions` tell a client not to repeat a write blindly:
 
-- `mutation_applied: true`: the request failed (timeout or response limit), but a
-  mutation in it was committed.
+- `mutation_applied: true`: on every error of a request in which a mutation
+  field committed nonetheless: an earlier root field of the same mutation
+  (see [Mutation results](#mutation-results-returning)), or the failing field
+  itself when a timeout or response limit hit after its commit. `data` can be
+  `null` (non-null propagation from the failed field), so this flag can be
+  the only sign of the write.
 - `outcome_unknown: true` (code `database_error`): the connection broke during
   `COMMIT`, so the write may or may not have been applied.
 
@@ -2124,9 +2165,9 @@ execution gets another status and `{"errors": [...]}`:
 | 400 | `bad_request` | a malformed body, a JSON array (batched requests are not supported), a missing query |
 | 400 | `query_too_complex` | over `max_query_depth`, `max_operations`, `max_aliases` or `max_query_cost` ([Request limits](#request-limits)) |
 | 400 | `introspection_disabled` | `__schema` or `__type` for a role without introspection |
-| 401 | | a missing or invalid token |
-| 403 | | a role that is not allowed |
-| 405 | | a method other than POST (a GET that accepts HTML gets GraphiQL, if it is on) |
+| 401 | `unauthorized` | a missing or invalid token |
+| 403 | `forbidden` | a role that is not allowed |
+| 405 | `method_not_allowed` | a method other than POST (a GET that accepts HTML gets GraphiQL, if it is on) |
 | 408 | `request_timeout` | the body did not arrive within `read_timeout_seconds` |
 | 415 | `unsupported_media_type` | a POST whose `Content-Type` is not `application/json` |
 | 503 | `too_many_requests` | `max_concurrent_requests` are running; comes with `Retry-After: 1` |
@@ -2343,7 +2384,11 @@ What hook files can do:
 Resolvers are asynchronous: wrap the work in `Resolved::defer(async move { … })`
 so that several can run at once, and move slow computation (password hashing)
 to `tokio::task::spawn_blocking`, as `auth.rs` does. A panic in a resolver
-becomes an "internal error" of that field; its text goes to the log only.
+becomes an "internal error" of that field (`extensions.code:
+internal_error`); its text goes to the log only. An error a hook returns
+reaches the client with its message and, if it was made with
+`FieldError::coded(code, message)`, its code; otherwise its code is
+`hook_error`.
 
 ### Computed fields on table types (`object_field`)
 
@@ -2707,6 +2752,35 @@ changing its clients. These things differ on purpose.
   non-null variable now says `Variable "$v" of non-null type "Int!" must not
   be null.` instead of `... was not provided.`
 
+- **A filter variable that was not sent no longer widens the filter.**
+  `update_posts(where: {id: {_eq: $id}}, …)` or `delete_posts(where: {id:
+  {_eq: $id}})` with `$id` forgotten dropped the condition and changed every
+  row the role could reach (in Go, as in the GraphQL spec, an absent input
+  field is left out). In a `where` it is now an error that names it
+  (`where.id._eq: variable $id was not provided; …`); outside filters
+  (`_set`, insert objects, arguments) an unsent variable is still left out.
+- **`null` can be written in the query** (`_set: {body: null}`), as the
+  GraphQL spec allows. graphql-go v0.8.1, and so the Go version, refused it
+  as a syntax error (`Unexpected Name "null"`). It behaves like a variable
+  sent as `null`: `NULL` in `_set` and inserts, an error in filters and for
+  required (`!`) arguments and fields.
+- **`first: 0` tells whether there is a next page.** The Go version always
+  said `has_next_page: false`; now it is true when a row matches.
+- **`_has_key` takes any key name.** The Go version spliced the key into a
+  JSON path (`CONCAT('$.', ?)`): a key with a space failed with
+  `database_error`, `"x.y"` looked up `y` inside `x`, and `"*"` matched any
+  key. Keys are now compared literally.
+- **Every error has an `extensions.code`.** The Go version coded database,
+  permission, limit and timeout errors only. Parse and validation errors,
+  filter, cursor and input errors, hook errors and requests refused with an
+  HTTP status (`{"errors": [{"message": …, "extensions": {"code":
+  "unauthorized"}}]}`) now have one too; the messages are unchanged. See
+  [Errors](#errors).
+- **`mutation_applied` marks partial failures.** A request whose second
+  mutation field failed after the first committed answered like a plain
+  failure (with `data: null` when the failed field was non-null). Now every
+  error then carries `extensions.mutation_applied: true`.
+
 See [Null values and variables](#null-values-and-variables).
 
 **Improvements**
@@ -2871,7 +2945,9 @@ identity lookup failures do not reveal the database's message. The demo's
 `signin` hook answers an unknown user and a wrong password alike and in the
 same time, says "account is disabled" only after a correct password, and
 refuses a username for 5 minutes after 5 failures (per process; put a rate
-limit per client address in front of the gateway too). The demo
+limit per client address in front of the gateway too); the codes
+`invalid_credentials`, `account_disabled` and `too_many_attempts` tell
+these apart without the message. The demo
 `gqlgate.yaml` is for development: it turns on GraphiQL, `debug`,
 `expose_db_errors`, hot reload, CORS `*` and `allow_insecure_secret`, and the
 gateway warns about each of them at startup.
